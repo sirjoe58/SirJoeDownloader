@@ -10,6 +10,9 @@ on:
 permissions:
   contents: write
 
+env:
+  TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v2.0.{0}', github.run_number) }}
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -40,13 +43,20 @@ jobs:
           --add-binary "bin/ffprobe.exe;."
           --add-binary "bin/deno.exe;."
           downloader.py
-      - uses: actions/upload-artifact@v4
+      - name: Pubblica nella Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: windows
-          path: dist/SirJoeDownloader.exe
+          tag_name: ${{ env.TAG }}
+          name: SirJoe Downloader ${{ env.TAG }}
+          body: |
+            - Windows: scarica **SirJoeDownloader.exe** e avvialo.
+            - Mac (Intel): scarica **SirJoeDownloader-Mac-Intel.zip**, aprilo, sposta l'app in Applicazioni.
+              La prima volta: clic destro sull'app → Apri → Apri.
+          files: dist/SirJoeDownloader.exe
 
   mac:
     # Intel: compatibile con iMac Intel (macOS 11 Big Sur e successivi)
+    needs: windows
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -60,10 +70,11 @@ jobs:
       - name: ffmpeg, ffprobe e deno
         run: |
           mkdir -p bin
-          curl -L -o ffmpeg.zip https://evermeet.cx/ffmpeg/getrelease/zip
-          curl -L -o ffprobe.zip https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip
-          curl -L -o deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip
+          curl -fL -o ffmpeg.zip https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip
+          curl -fL -o ffprobe.zip https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip
+          curl -fL -o deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip
           unzip -o ffmpeg.zip -d bin && unzip -o ffprobe.zip -d bin && unzip -o deno.zip -d bin
+          find bin -mindepth 2 -type f -exec mv {} bin/ ;
           chmod +x bin/*
           file bin/*
       - name: Compila .app
@@ -77,34 +88,17 @@ jobs:
             downloader.py
           cd dist
           ditto -c -k --sequesterRsrc --keepParent "SirJoe Downloader.app" SirJoeDownloader-Mac-Intel.zip
-      - uses: actions/upload-artifact@v4
+      - name: Aggiungi alla Release
+        uses: softprops/action-gh-release@v2
         with:
-          name: mac
-          path: dist/SirJoeDownloader-Mac-Intel.zip
+          tag_name: ${{ env.TAG }}
+          files: dist/SirJoeDownloader-Mac-Intel.zip
 
-  release:
+  pulizia:
+    if: always()
     needs: [windows, mac]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: out
-      - name: Nome versione
-        id: ver
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          else echo "tag=v2.0.${{ github.run_number }}" >> $GITHUB_OUTPUT; fi
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.ver.outputs.tag }}
-          name: SirJoe Downloader ${{ steps.ver.outputs.tag }}
-          body: |
-            - Windows: scarica **SirJoeDownloader.exe** e avvialo.
-            - Mac (Intel): scarica **SirJoeDownloader-Mac-Intel.zip**, aprilo, sposta l'app in Applicazioni.
-              La prima volta: clic destro sull'app → Apri → Apri.
-          files: |
-            out/windows/SirJoeDownloader.exe
-            out/mac/SirJoeDownloader-Mac-Intel.zip
       - name: Tieni solo le ultime 2 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
