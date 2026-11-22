@@ -1,14 +1,21 @@
-# SirJoe Downloader
+# SirJoe Downloader 2.0
 
-Programma Windows per scaricare da YouTube e altri siti/social (Facebook, Instagram, TikTok, X, Vimeo...):
-- video completo (video + audio, mp4)
-- solo audio (mp3, m4a, opus, wav)
-- solo video senza audio
+Scarica **video completi** o **solo audio** da YouTube (singoli video, **playlist intere**, **canali interi**)
+e da tutti i siti supportati da yt-dlp (Facebook, Instagram, TikTok, X, Vimeo, Twitch, SoundCloud...).
+Per Windows e Mac (Intel).
 
-Usa yt-dlp e ffmpeg (già incluso nell'exe). Nessuna installazione: scarica `SirJoeDownloader.exe` dalle Releases e avvialo.
+## Come si usa
+1. Incolla il link (video, playlist o canale, es. `https://www.youtube.com/@nomecanale`).
+2. Scegli **Solo questo video** oppure **Tutta la playlist / tutto il canale**.
+   Per i canali YouTube scegli la sezione: Video, Shorts, Dirette o Tutto il canale.
+3. Scegli il formato: **Video completo**, **Solo audio** (mp3, m4a, opus, wav) o Solo video.
+4. *(Facoltativo)* Premi **Analizza link**: compare l'elenco dei video, togli la spunta a quelli che non vuoi.
+5. Premi **SCARICA**. Con **FERMA** puoi interrompere.
 
-## Come si compila
-Su GitHub: Actions -> "Build Windows exe" -> Run workflow. L'exe compare in Releases.
-Si ricompila da solo ogni mese per tenere yt-dlp aggiornato. Restano solo le ultime 2 Release.
+Opzioni: sottocartella col nome della playlist/canale, numerazione dei file,
+"salta i video già scaricati" (utile per aggiornare un canale scaricando solo i nuovi video).
 
-Usalo solo per contenuti tuoi, con licenza libera o per uso personale.
+## Compilare
+Le versioni Windows (.exe) e Mac (.app) vengono create da GitHub Actions:
+crea un tag `vX.Y.Z` e invialo (`git tag v2.0.0 && git push --tags`), oppure avvia il workflow a mano dalla scheda Actions. Ogni mese si ricompila da solo con yt-dlp aggiornato.
+La Release viene pubblicata in automatico e restano solo le ultime 2.
