@@ -1,9 +1,9 @@
-name: Build Windows exe
+name: Build SirJoe Downloader (Windows + Mac)
 
 on:
-  workflow_dispatch:
   push:
-    tags: ["v*"]
+    tags: ['v*']          # es. git tag v2.0.0 && git push --tags  -> crea la Release
+  workflow_dispatch:      # avvio manuale dalla scheda Actions
   schedule:
     - cron: "0 5 1 * *"   # ricompila ogni mese con yt-dlp aggiornato
 
@@ -11,51 +11,108 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
-      - name: Installa dipendenze
+          python-version: '3.12'
+      - name: Librerie
         run: |
-          pip install -U yt-dlp pyinstaller
-
-      - name: Scarica ffmpeg
+          python -m pip install --upgrade pip
+          pip install pyinstaller "yt-dlp[default]"
+      - name: ffmpeg, ffprobe e deno
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
-          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
-          Get-ChildItem -Path ffmpeg_tmp -Recurse -Include ffmpeg.exe,ffprobe.exe | Copy-Item -Destination .
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Invoke-WebRequest https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath ff
+          Get-ChildItem ff -Recurse -Include ffmpeg.exe,ffprobe.exe | Copy-Item -Destination bin
+          Invoke-WebRequest https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
+          Expand-Archive deno.zip -DestinationPath bin
+          Get-ChildItem bin
+      - name: Compila .exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name SirJoeDownloader
+          --collect-all yt_dlp --collect-all yt_dlp_ejs
+          --add-binary "bin/ffmpeg.exe;."
+          --add-binary "bin/ffprobe.exe;."
+          --add-binary "bin/deno.exe;."
+          downloader.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/SirJoeDownloader.exe
 
-      - name: Compila
+  mac:
+    # Intel: compatibile con iMac Intel (macOS 11 Big Sur e successivi)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Librerie
         run: |
-          pyinstaller --onefile --windowed --name SirJoeDownloader `
-            --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." `
-            --collect-all yt_dlp downloader.py
+          python -m pip install --upgrade pip
+          pip install pyinstaller "yt-dlp[default]"
+      - name: ffmpeg, ffprobe e deno
+        run: |
+          mkdir -p bin
+          curl -L -o ffmpeg.zip https://evermeet.cx/ffmpeg/getrelease/zip
+          curl -L -o ffprobe.zip https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip
+          curl -L -o deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip
+          unzip -o ffmpeg.zip -d bin && unzip -o ffprobe.zip -d bin && unzip -o deno.zip -d bin
+          chmod +x bin/*
+          file bin/*
+      - name: Compila .app
+        run: |
+          pyinstaller --noconfirm --windowed --onedir --name "SirJoe Downloader" \
+            --osx-bundle-identifier it.sirjoe.downloader \
+            --collect-all yt_dlp --collect-all yt_dlp_ejs \
+            --add-binary "bin/ffmpeg:." \
+            --add-binary "bin/ffprobe:." \
+            --add-binary "bin/deno:." \
+            downloader.py
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent "SirJoe Downloader.app" SirJoeDownloader-Mac-Intel.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/SirJoeDownloader-Mac-Intel.zip
 
+  release:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
       - name: Nome versione
         id: ver
-        shell: bash
         run: |
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          else echo "tag=v1.0.${{ github.run_number }}" >> $GITHUB_OUTPUT; fi
-
-      - name: Pubblica Release
-        uses: softprops/action-gh-release@v2
+          else echo "tag=v2.0.${{ github.run_number }}" >> $GITHUB_OUTPUT; fi
+      - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: SirJoe Downloader ${{ steps.ver.outputs.tag }}
-          files: dist/SirJoeDownloader.exe
-
+          body: |
+            - Windows: scarica **SirJoeDownloader.exe** e avvialo.
+            - Mac (Intel): scarica **SirJoeDownloader-Mac-Intel.zip**, aprilo, sposta l'app in Applicazioni.
+              La prima volta: clic destro sull'app → Apri → Apri.
+          files: |
+            out/windows/SirJoeDownloader.exe
+            out/mac/SirJoeDownloader-Mac-Intel.zip
       - name: Tieni solo le ultime 2 Release
-        shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release list --limit 100 --json tagName --jq '.[2:] | .[].tagName' | while read t; do
-            gh release delete "$t" --cleanup-tag -y
+          gh release list --limit 100 --json tagName,createdAt \
+            -q 'sort_by(.createdAt) | reverse | .[2:] | .[].tagName' |
+          while read -r t; do
+            echo "Elimino la vecchia release $t"
+            gh release delete "$t" --yes --cleanup-tag
           done
