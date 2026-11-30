@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*']          # es. git tag v2.0.0 && git push --tags  -> crea la Release
   workflow_dispatch:      # avvio manuale dalla scheda Actions
+    inputs:
+      mac:
+        description: 'Compila anche la versione per Mac'
+        type: boolean
+        default: false
   schedule:
     - cron: "0 5 1 * *"   # ricompila ogni mese con yt-dlp aggiornato
 
@@ -11,7 +16,7 @@ permissions:
   contents: write
 
 env:
-  TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v2.0.{0}', github.run_number) }}
+  TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v2.1.{0}', github.run_number) }}
 
 jobs:
   windows:
@@ -50,13 +55,14 @@ jobs:
           name: SirJoe Downloader ${{ env.TAG }}
           body: |
             - Windows: scarica **SirJoeDownloader.exe** e avvialo.
-            - Mac (Intel): scarica **SirJoeDownloader-Mac-Intel.zip**, aprilo, sposta l'app in Applicazioni.
+            - Mac (Intel), se presente: scarica **SirJoeDownloader-Mac-Intel.zip**, aprilo, sposta l'app in Applicazioni.
               La prima volta: clic destro sull'app → Apri → Apri.
           files: dist/SirJoeDownloader.exe
 
   mac:
     # Intel: compatibile con iMac Intel (macOS 11 Big Sur e successivi)
     needs: windows
+    if: github.event_name == 'workflow_dispatch' && inputs.mac
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

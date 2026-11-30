@@ -1,16 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-SirJoe Downloader 2.0
+SirJoe Downloader 2.1
 Scarica video o solo audio da YouTube (video singoli, playlist intere,
 canali interi) e da tutti i siti supportati da yt-dlp
 (Facebook, Instagram, TikTok, X, Vimeo, Dailymotion, Twitch, SoundCloud...).
-Funziona su Windows e Mac.
+
+Novita' 2.1:
+- coda fino a 10 link, scaricati in automatico uno dopo l'altro
+- per ogni link si scelgono i brani/video da scaricare
+- una cartella separata per ogni link
+- pulsante FERMA che interrompe subito (anche durante l'analisi)
+- pulsanti per svuotare la coda e dimenticare i video gia' scaricati
 """
 import json
 import os
 import queue
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -20,17 +27,17 @@ import yt_dlp
 from yt_dlp.utils import DownloadCancelled
 
 APP = 'SirJoe Downloader'
-VERSION = '2.0'
+VERSION = '2.1'
 IS_WIN = sys.platform.startswith('win')
 IS_MAC = sys.platform == 'darwin'
 SETTINGS_FILE = os.path.join(os.path.expanduser('~'), '.sirjoe_downloader.json')
 ARCHIVE_NAME = 'sirjoe_gia_scaricati.txt'
+MAX_CODA = 10
 
 QUALITA_VIDEO = ['Migliore', '2160p (4K)', '1440p', '1080p', '720p', '480p', '360p']
 FORMATI_AUDIO = ['mp3', 'm4a', 'opus', 'wav', 'originale']
 QUALITA_AUDIO = ['128 kbps', '192 kbps', '256 kbps', '320 kbps']
 
-# Sezioni di un canale YouTube
 SEZIONI_CANALE = {
     'Video': 'videos',
     'Shorts': 'shorts',
@@ -41,10 +48,22 @@ YT_CANALE_RE = re.compile(
     r'^(https?://(?:www\.|m\.)?youtube\.com/'
     r'(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+))'
     r'(?:/([^/?#]*))?', re.I)
+URL_RE = re.compile(r'https?://[^\s<>"\']+', re.I)
+
+STATI = {
+    'nuovo': 'In attesa di analisi',
+    'analisi': 'Analisi in corso...',
+    'pronto': 'Pronto',
+    'scarica': 'Download in corso...',
+    'fatto': 'Completato',
+    'interrotto': 'Interrotto',
+    'errore': 'Errore',
+    'vuoto': 'Nessun brano',
+}
 
 
 # ----------------------------------------------------------------------------
-# Programmi di supporto (ffmpeg, ffprobe, deno) inclusi nell'app
+# Funzioni di supporto
 # ----------------------------------------------------------------------------
 def base_dir():
     return getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
@@ -67,7 +86,6 @@ DENO = trova_programma('deno')
 
 
 def opzioni_base():
-    """Opzioni comuni a analisi e download."""
     o = {'remote_components': ['ejs:github']}
     if DENO:
         o['js_runtimes'] = {'deno': {'path': DENO}, 'node': {}}
@@ -78,8 +96,16 @@ def opzioni_base():
     return o
 
 
+def estrai_link(testo):
+    """Trova tutti i link in un testo (anche piu' righe), senza doppioni."""
+    testo = (testo or '').strip()
+    trovati = [m.group(0).rstrip(').,;') for m in URL_RE.finditer(testo)]
+    if not trovati and testo and ' ' not in testo and '.' in testo:
+        trovati = ['https://' + testo]          # es. youtu.be/xxxx senza https
+    return list(dict.fromkeys(trovati))
+
+
 def url_canale(url, sezione):
-    """Se il link e' un canale YouTube restituisce il link della sezione scelta."""
     m = YT_CANALE_RE.match(url.strip())
     if not m:
         return None
@@ -104,7 +130,6 @@ def durata(sec):
 
 
 def formato_scelto(modo, qualita, formato_audio, kbps):
-    """Restituisce le opzioni yt-dlp per il tipo di download scelto."""
     h = re.match(r'(\d+)', qualita or '')
     hf = f'[height<={h.group(1)}]' if h else ''
     o = {}
@@ -127,15 +152,24 @@ def formato_scelto(modo, qualita, formato_audio, kbps):
 
 
 class QLogger:
-    def __init__(self, q):
+    """Manda i messaggi di yt-dlp al registro; se e' stato premuto FERMA
+    interrompe subito il lavoro (anche durante l'analisi di playlist lunghe)."""
+
+    def __init__(self, q, stop=None):
         self.q = q
+        self.stop = stop
+
+    def _controlla(self):
+        if self.stop is not None and self.stop.is_set():
+            raise DownloadCancelled('Interrotto dall\'utente')
 
     def debug(self, m):
-        if m.startswith('[debug]'):
-            return
-        self.q.put(('log', m))
+        self._controlla()
+        if not m.startswith('[debug]'):
+            self.q.put(('log', m))
 
     def info(self, m):
+        self._controlla()
         self.q.put(('log', m))
 
     def warning(self, m):
@@ -146,27 +180,177 @@ class QLogger:
 
 
 # ----------------------------------------------------------------------------
+# Motore: analisi e download (non usa la finestra, comunica con una coda)
+# ----------------------------------------------------------------------------
+class Motore:
+    def __init__(self, q, stop):
+        self.q = q
+        self.stop = stop
+        self.prefisso = ''
+        self.scaricato = False
+
+    def controlla(self):
+        if self.stop.is_set():
+            raise DownloadCancelled('Interrotto dall\'utente')
+
+    # ------------------------------------------------------------ analisi
+    def analizza(self, link, tutto, limite):
+        """Restituisce (titolo, elenco_video)."""
+        o = opzioni_base()
+        o.update({'extract_flat': 'in_playlist', 'skip_download': True,
+                  'noplaylist': not tutto, 'ignoreerrors': True,
+                  'logger': QLogger(self.q, self.stop), 'noprogress': True})
+        if limite:
+            o['playlistend'] = limite
+        risultati, visti = [], set()
+        with yt_dlp.YoutubeDL(o) as y:
+            info = y.extract_info(link, download=False)
+            self.controlla()
+            if not info:
+                raise RuntimeError('Nessun video trovato a questo link.')
+            titolo = info.get('title') or info.get('uploader') or info.get('id') or link
+            self.raccogli(y, info, risultati, visti, 0, limite, link)
+        for n, it in enumerate(risultati, 1):
+            it['num'] = n
+        return titolo, risultati
+
+    def raccogli(self, y, info, out, visti, livello, limite, link):
+        self.controlla()
+        tipo = info.get('_type', 'video')
+        if tipo in ('playlist', 'multi_video') and info.get('entries') is not None:
+            for e in info['entries']:
+                self.controlla()
+                if limite and len(out) >= limite:
+                    return
+                if not e:
+                    continue
+                annidata = (e.get('_type') == 'playlist'
+                            or (e.get('ie_key') == 'YoutubeTab' and livello < 2))
+                if annidata:
+                    sub = e if e.get('entries') is not None else y.extract_info(e.get('url'), download=False)
+                    if sub:
+                        self.raccogli(y, sub, out, visti, livello + 1, limite, link)
+                    continue
+                url = e.get('webpage_url') or e.get('url') or e.get('original_url')
+                if not url or url in visti:
+                    continue
+                visti.add(url)
+                out.append({'url': url, 'title': e.get('title') or url,
+                            'duration': e.get('duration')})
+        else:
+            url = info.get('webpage_url') or info.get('original_url') or link
+            if url not in visti:
+                visti.add(url)
+                out.append({'url': url, 'title': info.get('title') or url,
+                            'duration': info.get('duration')})
+
+    # ------------------------------------------------------------ download
+    def hook(self, d):
+        self.controlla()
+        self.scaricato = True
+        if d['status'] == 'downloading':
+            tot = d.get('total_bytes') or d.get('total_bytes_estimate')
+            s = self.prefisso
+            if tot:
+                pct = d.get('downloaded_bytes', 0) * 100 / tot
+                self.q.put(('pct', pct))
+                s += f'  {pct:.0f}%'
+            sp = d.get('speed')
+            if sp:
+                s += f'  ({sp / 1048576:.1f} MB/s)'
+            self.q.put(('status', s))
+        elif d['status'] == 'finished':
+            self.q.put(('pct', 100))
+            self.q.put(('status', self.prefisso + '  elaborazione file...'))
+
+    def pp_hook(self, d):
+        self.controlla()
+
+    def opzioni(self, cfg, cartella, nome):
+        o = opzioni_base()
+        o.update({
+            'outtmpl': os.path.join(cartella, nome),
+            'noplaylist': True,
+            'logger': QLogger(self.q, self.stop),
+            'progress_hooks': [self.hook],
+            'postprocessor_hooks': [self.pp_hook],
+            'noprogress': True,
+            'windowsfilenames': True,
+            'ignoreerrors': True,
+            'retries': 5,
+            'fragment_retries': 5,
+            'concurrent_fragment_downloads': 4,
+        })
+        if cfg['salta']:   # elenco dei gia' scaricati, uno per ogni cartella
+            o['download_archive'] = os.path.join(cartella, ARCHIVE_NAME)
+        o.update(cfg['formato'])
+        return o
+
+    def scarica(self, eid, titolo, brani, cfg, n_link, tot_link):
+        """Scarica i brani scelti di un link. Restituisce (ok, errori, saltati, interrotto)."""
+        cartella = cfg['cartella']
+        if cfg['separate']:
+            cartella = os.path.join(cartella, nome_cartella(titolo))
+        os.makedirs(cartella, exist_ok=True)
+        totale = len(brani)
+        ok = errori = saltati = 0
+        try:
+            for pos, it in enumerate(brani, 1):
+                self.controlla()
+                idx = it['num'] - 1
+                self.q.put(('riga', (eid, idx, '⏳')))
+                nome = '%(title).150B [%(id)s].%(ext)s'
+                if cfg['numera'] and totale > 1:
+                    nome = f'{it["num"]:03d} - ' + nome
+                self.prefisso = f'Link {n_link} di {tot_link} · brano {pos} di {totale}'
+                self.scaricato = False
+                self.q.put(('pct', 0))
+                self.q.put(('status', self.prefisso))
+                self.q.put(('log', f'[{pos}/{totale}] {it["title"]}'))
+                try:
+                    with yt_dlp.YoutubeDL(self.opzioni(cfg, cartella, nome)) as y:
+                        rc = y.download([it['url']])
+                except DownloadCancelled:
+                    self.q.put(('riga', (eid, idx, '')))
+                    raise
+                if rc:
+                    errori += 1
+                    simbolo = '✗'
+                elif not self.scaricato:
+                    saltati += 1
+                    simbolo = '='
+                else:
+                    ok += 1
+                    simbolo = '✔'
+                self.q.put(('riga', (eid, idx, simbolo)))
+        except DownloadCancelled:
+            return ok, errori, saltati, True
+        return ok, errori, saltati, False
+
+
+# ----------------------------------------------------------------------------
 # Finestra principale
 # ----------------------------------------------------------------------------
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f'{APP} {VERSION}')
-        self.geometry('900x780')
-        self.minsize(760, 620)
+        self.geometry('980x880')
+        self.minsize(880, 700)
         self.q = queue.Queue()
-        self.busy = False
         self.stop_flag = threading.Event()
-        self.items = []          # elenco video trovati dall'analisi
-        self.checked = set()     # indici dei video spuntati
-        self.analisi_valida = False
-        self._ignora_trace = False
-        self.prefisso = ''
-        self.scaricato = False
+        self.motore = Motore(self.q, self.stop_flag)
+        self.busy = False
+        self.modo_scarica = False
+        self.btn_premuto = False
+        self.cfg = None
+        self.coda = []            # link in coda (dizionari)
+        self.prossimo_id = 1
+        self.corrente = None      # link mostrato nell'elenco brani
 
         cfg = self.carica_impostazioni()
         self.url = tk.StringVar()
-        self.contenuto = tk.StringVar(value='single')
+        self.contenuto = tk.StringVar(value='all')
         self.sezione = tk.StringVar(value=cfg.get('sezione', 'Video'))
         self.limite = tk.StringVar(value='0')
         self.mode = tk.StringVar(value=cfg.get('mode', 'full'))
@@ -174,128 +358,138 @@ class App(tk.Tk):
         self.aformat = tk.StringVar(value=cfg.get('aformat', 'mp3'))
         self.abitrate = tk.StringVar(value=cfg.get('abitrate', '192 kbps'))
         self.folder = tk.StringVar(value=cfg.get('folder') or os.path.join(os.path.expanduser('~'), 'Downloads'))
-        self.sottocartella = tk.BooleanVar(value=cfg.get('sottocartella', True))
+        self.separate = tk.BooleanVar(value=cfg.get('separate', True))
         self.numera = tk.BooleanVar(value=cfg.get('numera', True))
         self.salta = tk.BooleanVar(value=cfg.get('salta', True))
 
         self.costruisci_finestra()
-
-        for v in (self.url, self.contenuto, self.sezione, self.limite):
-            v.trace_add('write', self.analisi_scaduta)
         self.mode.trace_add('write', lambda *a: self.aggiorna_stato_formati())
         self.aggiorna_stato_formati()
-
         self.protocol('WM_DELETE_WINDOW', self.chiudi)
         self.after(100, self.poll)
         if not FFMPEG:
             self.write('Attenzione: ffmpeg non trovato. Unione video+audio e '
                        'conversione in mp3 non funzioneranno.')
 
-    # ---------------------------------------------------------------- UI
+    # ================================================================ UI
     def costruisci_finestra(self):
-        pad = {'padx': 10, 'pady': 4}
+        pad = {'padx': 8, 'pady': 3}
         f = ttk.Frame(self)
-        f.pack(fill='both', expand=True, padx=8, pady=8)
+        f.pack(fill='both', expand=True, padx=8, pady=6)
 
-        ttk.Label(f, text='Link (video, playlist o canale YouTube, Facebook, Instagram, '
-                          'TikTok, X, Vimeo...):').pack(anchor='w', **pad)
+        ttk.Label(f, text=f'Link (video, playlist o canale). Puoi incollarne fino a {MAX_CODA} insieme:'
+                  ).pack(anchor='w', **pad)
         row = ttk.Frame(f)
         row.pack(fill='x', **pad)
         e = ttk.Entry(row, textvariable=self.url)
         e.pack(side='left', fill='x', expand=True)
-        e.bind('<Return>', lambda ev: self.analizza())
-        ttk.Button(row, text='Incolla', command=self.paste).pack(side='left', padx=(6, 0))
-        self.btn_analizza = ttk.Button(row, text='Analizza link', command=self.analizza)
-        self.btn_analizza.pack(side='left', padx=(6, 0))
+        e.bind('<Return>', lambda ev: self.aggiungi())
+        ttk.Button(row, text='Incolla', command=self.incolla).pack(side='left', padx=(6, 0))
+        ttk.Button(row, text='Aggiungi alla coda', command=self.aggiungi).pack(side='left', padx=(6, 0))
 
-        # --- cosa scaricare dal link
-        box = ttk.LabelFrame(f, text='Cosa scaricare dal link')
-        box.pack(fill='x', **pad)
-        r1 = ttk.Frame(box)
-        r1.pack(fill='x', padx=6, pady=2)
-        ttk.Radiobutton(r1, text='Solo questo video', variable=self.contenuto,
-                        value='single').pack(side='left', padx=4)
-        ttk.Radiobutton(r1, text='Tutta la playlist / tutto il canale', variable=self.contenuto,
-                        value='all').pack(side='left', padx=12)
-        r2 = ttk.Frame(box)
-        r2.pack(fill='x', padx=6, pady=(2, 6))
-        ttk.Label(r2, text='Sezione canale YouTube:').pack(side='left', padx=4)
-        ttk.Combobox(r2, textvariable=self.sezione, state='readonly', width=38,
-                     values=list(SEZIONI_CANALE)).pack(side='left', padx=4)
-        ttk.Label(r2, text='Massimo video (0 = tutti):').pack(side='left', padx=(16, 4))
-        ttk.Spinbox(r2, from_=0, to=100000, increment=10, width=7,
-                    textvariable=self.limite).pack(side='left')
+        # --- opzioni nuovi link + formato, affiancati
+        two = ttk.Frame(f)
+        two.pack(fill='x', **pad)
+        two.columnconfigure(0, weight=1)
+        two.columnconfigure(1, weight=1)
 
-        # --- formato
-        fbox = ttk.LabelFrame(f, text='Formato')
-        fbox.pack(fill='x', **pad)
-        r3 = ttk.Frame(fbox)
-        r3.pack(fill='x', padx=6, pady=2)
-        ttk.Radiobutton(r3, text='Video completo (video + audio)', variable=self.mode,
-                        value='full').pack(side='left', padx=4)
-        ttk.Radiobutton(r3, text='Solo audio', variable=self.mode,
-                        value='audio').pack(side='left', padx=12)
-        ttk.Radiobutton(r3, text='Solo video (senza audio)', variable=self.mode,
-                        value='video').pack(side='left', padx=12)
-        r4 = ttk.Frame(fbox)
-        r4.pack(fill='x', padx=6, pady=(2, 6))
-        ttk.Label(r4, text='Qualità video:').pack(side='left', padx=4)
-        self.cb_qv = ttk.Combobox(r4, textvariable=self.quality, state='readonly', width=11,
-                                  values=QUALITA_VIDEO)
-        self.cb_qv.pack(side='left', padx=(4, 16))
-        ttk.Label(r4, text='Formato audio:').pack(side='left')
-        self.cb_fa = ttk.Combobox(r4, textvariable=self.aformat, state='readonly', width=9,
-                                  values=FORMATI_AUDIO)
-        self.cb_fa.pack(side='left', padx=(4, 16))
-        ttk.Label(r4, text='Qualità audio:').pack(side='left')
-        self.cb_qa = ttk.Combobox(r4, textvariable=self.abitrate, state='readonly', width=9,
-                                  values=QUALITA_AUDIO)
-        self.cb_qa.pack(side='left', padx=4)
+        box = ttk.LabelFrame(two, text='Per i prossimi link aggiunti')
+        box.grid(row=0, column=0, sticky='nsew', padx=(0, 4))
+        ttk.Radiobutton(box, text='Tutta la playlist / il canale (se c\'è)', variable=self.contenuto,
+                        value='all').grid(row=0, column=0, columnspan=2, sticky='w', padx=6, pady=1)
+        ttk.Radiobutton(box, text='Solo il video del link', variable=self.contenuto,
+                        value='single').grid(row=1, column=0, columnspan=2, sticky='w', padx=6, pady=1)
+        ttk.Label(box, text='Sezione canale YouTube:').grid(row=2, column=0, sticky='w', padx=6, pady=1)
+        ttk.Combobox(box, textvariable=self.sezione, state='readonly', width=34,
+                     values=list(SEZIONI_CANALE)).grid(row=2, column=1, sticky='w', padx=4, pady=1)
+        ttk.Label(box, text='Massimo video (0 = tutti):').grid(row=3, column=0, sticky='w', padx=6, pady=(1, 5))
+        ttk.Spinbox(box, from_=0, to=100000, increment=10, width=7,
+                    textvariable=self.limite).grid(row=3, column=1, sticky='w', padx=4, pady=(1, 5))
 
-        # --- elenco video
-        lbox = ttk.LabelFrame(f, text='Video trovati (clic su una riga per spuntarla o toglierla)')
-        lbox.pack(fill='both', expand=True, **pad)
-        tf = ttk.Frame(lbox)
+        fbox = ttk.LabelFrame(two, text='Formato')
+        fbox.grid(row=0, column=1, sticky='nsew', padx=(4, 0))
+        rf = ttk.Frame(fbox)
+        rf.grid(row=0, column=0, columnspan=2, sticky='w', padx=4)
+        ttk.Radiobutton(rf, text='Video completo', variable=self.mode, value='full').pack(side='left', padx=2)
+        ttk.Radiobutton(rf, text='Solo audio', variable=self.mode, value='audio').pack(side='left', padx=8)
+        ttk.Radiobutton(rf, text='Solo video (muto)', variable=self.mode, value='video').pack(side='left', padx=2)
+        ttk.Label(fbox, text='Qualità video:').grid(row=1, column=0, sticky='w', padx=6, pady=1)
+        self.cb_qv = ttk.Combobox(fbox, textvariable=self.quality, state='readonly', width=11, values=QUALITA_VIDEO)
+        self.cb_qv.grid(row=1, column=1, sticky='w', padx=4, pady=1)
+        ttk.Label(fbox, text='Formato audio:').grid(row=2, column=0, sticky='w', padx=6, pady=1)
+        self.cb_fa = ttk.Combobox(fbox, textvariable=self.aformat, state='readonly', width=11, values=FORMATI_AUDIO)
+        self.cb_fa.grid(row=2, column=1, sticky='w', padx=4, pady=1)
+        ttk.Label(fbox, text='Qualità audio:').grid(row=3, column=0, sticky='w', padx=6, pady=(1, 5))
+        self.cb_qa = ttk.Combobox(fbox, textvariable=self.abitrate, state='readonly', width=11, values=QUALITA_AUDIO)
+        self.cb_qa.grid(row=3, column=1, sticky='w', padx=4, pady=(1, 5))
+
+        # --- coda dei link
+        cbox = ttk.LabelFrame(f, text=f'Coda dei link (max {MAX_CODA}) – clic sul ✓ per includere/escludere, '
+                                      'clic sulla riga per scegliere i brani')
+        cbox.pack(fill='both', expand=True, **pad)
+        cf = ttk.Frame(cbox)
+        cf.pack(fill='both', expand=True, padx=6, pady=(4, 2))
+        self.tcoda = ttk.Treeview(cf, columns=('ok', 'n', 'titolo', 'stato', 'brani'),
+                                  show='headings', height=5, selectmode='browse')
+        for col, txt, w, anc, st in (('ok', '✓', 34, 'center', False), ('n', 'N.', 34, 'e', False),
+                                     ('titolo', 'Link / titolo', 520, 'w', True),
+                                     ('stato', 'Stato', 200, 'w', False), ('brani', 'Brani', 80, 'e', False)):
+            self.tcoda.heading(col, text=txt)
+            self.tcoda.column(col, width=w, anchor=anc, stretch=st)
+        csb = ttk.Scrollbar(cf, command=self.tcoda.yview)
+        self.tcoda.configure(yscrollcommand=csb.set)
+        self.tcoda.pack(side='left', fill='both', expand=True)
+        csb.pack(side='right', fill='y')
+        self.tcoda.bind('<Button-1>', self.clic_coda)
+        cb = ttk.Frame(cbox)
+        cb.pack(fill='x', padx=6, pady=(2, 5))
+        ttk.Button(cb, text='Rimuovi link', command=self.rimuovi).pack(side='left')
+        ttk.Button(cb, text='Togli i completati', command=self.togli_completati).pack(side='left', padx=6)
+        ttk.Button(cb, text='Svuota coda', command=self.svuota_coda).pack(side='left')
+        self.lbl_coda = ttk.Label(cb, text='Coda vuota.')
+        self.lbl_coda.pack(side='left', padx=12)
+
+        # --- brani del link selezionato
+        bbox = ttk.LabelFrame(f, text='Brani del link selezionato – clic su una riga per spuntarla o toglierla')
+        bbox.pack(fill='both', expand=True, **pad)
+        tf = ttk.Frame(bbox)
         tf.pack(fill='both', expand=True, padx=6, pady=(4, 2))
         self.tree = ttk.Treeview(tf, columns=('ok', 'n', 'titolo', 'durata'),
-                                 show='headings', height=8, selectmode='none')
-        for col, txt, w, anc, st in (('ok', '✓', 34, 'center', False),
-                                     ('n', 'N.', 50, 'e', False),
-                                     ('titolo', 'Titolo', 560, 'w', True),
-                                     ('durata', 'Durata', 70, 'e', False)):
+                                 show='headings', height=7, selectmode='none')
+        for col, txt, w, anc, st in (('ok', '✓', 34, 'center', False), ('n', 'N.', 50, 'e', False),
+                                     ('titolo', 'Titolo', 640, 'w', True), ('durata', 'Durata', 70, 'e', False)):
             self.tree.heading(col, text=txt)
             self.tree.column(col, width=w, anchor=anc, stretch=st)
         tsb = ttk.Scrollbar(tf, command=self.tree.yview)
         self.tree.configure(yscrollcommand=tsb.set)
         self.tree.pack(side='left', fill='both', expand=True)
         tsb.pack(side='right', fill='y')
-        self.tree.bind('<Button-1>', self.clic_riga)
-        rb = ttk.Frame(lbox)
-        rb.pack(fill='x', padx=6, pady=(2, 6))
+        self.tree.bind('<Button-1>', self.clic_brano)
+        rb = ttk.Frame(bbox)
+        rb.pack(fill='x', padx=6, pady=(2, 5))
         ttk.Button(rb, text='Seleziona tutti', command=lambda: self.spunta_tutti(True)).pack(side='left')
         ttk.Button(rb, text='Deseleziona tutti', command=lambda: self.spunta_tutti(False)).pack(side='left', padx=6)
-        self.lbl_conta = ttk.Label(rb, text='Premi "Analizza link" per vedere i video, '
-                                            'oppure "SCARICA" per scaricare subito.')
-        self.lbl_conta.pack(side='left', padx=10)
+        self.lbl_brani = ttk.Label(rb, text='Clicca un link nella coda per vederne i brani.')
+        self.lbl_brani.pack(side='left', padx=10)
 
         # --- opzioni e cartella
         ob = ttk.Frame(f)
         ob.pack(fill='x', **pad)
-        ttk.Checkbutton(ob, text='Sottocartella col nome della playlist/canale',
-                        variable=self.sottocartella).pack(side='left')
-        ttk.Checkbutton(ob, text='Numera i file', variable=self.numera).pack(side='left', padx=12)
+        ttk.Checkbutton(ob, text='Cartella separata per ogni link', variable=self.separate).pack(side='left')
+        ttk.Checkbutton(ob, text='Numera i file', variable=self.numera).pack(side='left', padx=10)
         ttk.Checkbutton(ob, text='Salta i video già scaricati', variable=self.salta).pack(side='left')
+        ttk.Button(ob, text='Dimentica i già scaricati', command=self.dimentica).pack(side='left', padx=10)
 
         fr = ttk.Frame(f)
         fr.pack(fill='x', **pad)
-        ttk.Label(fr, text='Cartella:').pack(side='left')
+        ttk.Label(fr, text='Cartella di destinazione:').pack(side='left')
         ttk.Entry(fr, textvariable=self.folder).pack(side='left', fill='x', expand=True, padx=6)
         ttk.Button(fr, text='Sfoglia...', command=self.pick).pack(side='left')
         ttk.Button(fr, text='Apri', command=self.apri_cartella).pack(side='left', padx=(6, 0))
 
         bb = ttk.Frame(f)
         bb.pack(fill='x', **pad)
-        self.btn = ttk.Button(bb, text='SCARICA', command=self.start)
+        self.btn = ttk.Button(bb, text='SCARICA LA CODA', command=self.scarica)
         self.btn.pack(side='left', fill='x', expand=True)
         self.btn_stop = ttk.Button(bb, text='FERMA', command=self.ferma, state='disabled')
         self.btn_stop.pack(side='left', padx=(6, 0))
@@ -307,7 +501,7 @@ class App(tk.Tk):
 
         lf = ttk.Frame(f)
         lf.pack(fill='both', **pad)
-        self.log = tk.Text(lf, height=6, state='disabled', wrap='word')
+        self.log = tk.Text(lf, height=4, state='disabled', wrap='word')
         sb = ttk.Scrollbar(lf, command=self.log.yview)
         self.log.configure(yscrollcommand=sb.set)
         self.log.pack(side='left', fill='both', expand=True)
@@ -319,12 +513,12 @@ class App(tk.Tk):
         self.cb_fa.configure(state='readonly' if audio else 'disabled')
         self.cb_qa.configure(state='readonly' if audio else 'disabled')
 
-    # ---------------------------------------------------------------- utilità UI
-    def paste(self):
-        try:
-            self.url.set(self.clipboard_get().strip())
-        except tk.TclError:
-            pass
+    # ================================================================ utilità
+    def write(self, t):
+        self.log.configure(state='normal')
+        self.log.insert('end', t + '\n')
+        self.log.see('end')
+        self.log.configure(state='disabled')
 
     def pick(self):
         d = filedialog.askdirectory(initialdir=self.folder.get())
@@ -333,70 +527,376 @@ class App(tk.Tk):
 
     def apri_cartella(self):
         d = self.folder.get()
-        os.makedirs(d, exist_ok=True)
         try:
+            os.makedirs(d, exist_ok=True)
             if IS_WIN:
                 os.startfile(d)
             elif IS_MAC:
-                os.system(f'open "{d}"')
+                subprocess.Popen(['open', d])
             else:
-                os.system(f'xdg-open "{d}"')
+                subprocess.Popen(['xdg-open', d])
         except Exception:
             pass
 
-    def write(self, t):
-        self.log.configure(state='normal')
-        self.log.insert('end', t + '\n')
-        self.log.see('end')
-        self.log.configure(state='disabled')
+    def limite_num(self):
+        try:
+            return max(0, int(self.limite.get()))
+        except ValueError:
+            return 0
 
-    def analisi_scaduta(self, *a):
-        if self._ignora_trace or self.busy:
+    def trova(self, eid):
+        for e in self.coda:
+            if e['id'] == eid:
+                return e
+        return None
+
+    def modificabile(self, e):
+        return e['stato'] not in ('analisi', 'scarica')
+
+    # ================================================================ coda
+    def incolla(self):
+        try:
+            testo = self.clipboard_get()
+        except tk.TclError:
             return
-        if self.items:
-            self.mostra_elenco([])
-        self.analisi_valida = False
-
-    def mostra_elenco(self, items):
-        self.items = items
-        self.checked = set(range(len(items)))
-        self.tree.delete(*self.tree.get_children())
-        for i, it in enumerate(items):
-            self.tree.insert('', 'end', iid=str(i),
-                             values=('✓', it['num'], it['title'], durata(it.get('duration'))))
-        self.aggiorna_conta()
-
-    def aggiorna_conta(self):
-        if not self.items:
-            self.lbl_conta.config(text='Nessun video in elenco.')
-            return
-        self.lbl_conta.config(text=f'{len(self.items)} video trovati, {len(self.checked)} selezionati')
-
-    def clic_riga(self, ev):
-        if self.busy:
-            return 'break'
-        iid = self.tree.identify_row(ev.y)
-        if not iid:
-            return
-        i = int(iid)
-        if i in self.checked:
-            self.checked.discard(i)
-            self.tree.set(iid, 'ok', '')
+        if len(estrai_link(testo)) > 1:
+            self.aggiungi(testo)          # piu' link: vanno subito in coda
         else:
-            self.checked.add(i)
-            self.tree.set(iid, 'ok', '✓')
-        self.aggiorna_conta()
+            self.url.set(testo.strip())
+
+    def aggiungi(self, testo=None):
+        testo = self.url.get() if testo is None else testo
+        links = estrai_link(testo)
+        if not links:
+            messagebox.showwarning(APP, 'Incolla prima un link.')
+            return
+        presenti = {e['url'] for e in self.coda}
+        nuovi = [u for u in links if u not in presenti]
+        posto = MAX_CODA - len(self.coda)
+        if posto <= 0:
+            messagebox.showwarning(APP, f'La coda è piena ({MAX_CODA} link). '
+                                        'Togli i completati o svuota la coda.')
+            return
+        scartati = len(nuovi) - posto
+        for u in nuovi[:posto]:
+            c = url_canale(u, self.sezione.get())
+            e = {'id': self.prossimo_id, 'url': u, 'link': c or u,
+                 'tutto': True if c else self.contenuto.get() == 'all',
+                 'limite': self.limite_num(), 'titolo': u, 'items': None,
+                 'checked': set(), 'marks': {}, 'sel': True, 'stato': 'nuovo', 'esito': ''}
+            self.prossimo_id += 1
+            self.coda.append(e)
+            self.tcoda.insert('', 'end', iid=str(e['id']))
+            self.aggiorna_riga_coda(e)
+        self.url.set('')
+        if scartati > 0:
+            messagebox.showinfo(APP, f'Coda piena: {scartati} link non sono stati aggiunti '
+                                     f'(massimo {MAX_CODA}).')
+        if len(nuovi) < len(links):
+            self.write(f'{len(links) - len(nuovi)} link erano già in coda.')
+        if self.coda and self.corrente is None:
+            self.mostra_brani(self.coda[0]['id'])
+        self.avvia_lavoro()               # analisi automatica
+
+    def aggiorna_riga_coda(self, e):
+        iid = str(e['id'])
+        if not self.tcoda.exists(iid):
+            return
+        n = self.coda.index(e) + 1
+        stato = STATI.get(e['stato'], e['stato'])
+        if e['esito']:
+            stato += ' – ' + e['esito']
+        brani = ''
+        if e['items'] is not None:
+            brani = f'{len(e["checked"])}/{len(e["items"])}'
+        self.tcoda.item(iid, values=('✓' if e['sel'] else '', n, e['titolo'], stato, brani))
+        self.aggiorna_conta_coda()
+
+    def aggiorna_conta_coda(self):
+        if not self.coda:
+            self.lbl_coda.config(text='Coda vuota.')
+            return
+        sel = sum(1 for e in self.coda if e['sel'])
+        self.lbl_coda.config(text=f'{len(self.coda)} link in coda, {sel} da scaricare')
+
+    def rinumera(self):
+        for e in self.coda:
+            self.aggiorna_riga_coda(e)
+
+    def clic_coda(self, ev):
+        iid = self.tcoda.identify_row(ev.y)
+        if not iid:
+            return 'break'
+        e = self.trova(int(iid))
+        if e is None:
+            return 'break'
+        self.tcoda.selection_set(iid)
+        if self.tcoda.identify_column(ev.x) == '#1' and self.modificabile(e):
+            e['sel'] = not e['sel']
+            if e['sel'] and e['stato'] in ('fatto', 'vuoto') and e['items']:
+                e['stato'], e['esito'], e['marks'] = 'pronto', '', {}
+            self.aggiorna_riga_coda(e)
+        self.mostra_brani(e['id'])
+        return 'break'
+
+    def rimuovi(self):
+        sel = self.tcoda.selection()
+        if not sel:
+            messagebox.showinfo(APP, 'Clicca prima su un link della coda.')
+            return
+        e = self.trova(int(sel[0]))
+        if e is None:
+            return
+        if not self.modificabile(e):
+            messagebox.showwarning(APP, 'Questo link è in lavorazione: premi prima FERMA.')
+            return
+        self.togli([e])
+
+    def togli(self, lista):
+        for e in lista:
+            self.coda.remove(e)
+            if self.tcoda.exists(str(e['id'])):
+                self.tcoda.delete(str(e['id']))
+            if self.corrente == e['id']:
+                self.corrente = None
+        if self.corrente is None:
+            self.mostra_brani(self.coda[0]['id'] if self.coda else None)
+        self.rinumera()
+        self.aggiorna_conta_coda()
+
+    def togli_completati(self):
+        self.togli([e for e in self.coda if e['stato'] in ('fatto', 'vuoto')])
+
+    def svuota_coda(self):
+        if not self.coda:
+            return
+        if self.busy:
+            messagebox.showwarning(APP, 'Premi prima FERMA, poi svuota la coda.')
+            return
+        if messagebox.askyesno(APP, 'Vuoi togliere tutti i link dalla coda?'):
+            self.togli(list(self.coda))
+            self.write('Coda svuotata.')
+
+    def archivi(self):
+        base = self.folder.get()
+        trovati = []
+        try:
+            for nome in [''] + sorted(os.listdir(base)):
+                p = os.path.join(base, nome, ARCHIVE_NAME)
+                if os.path.isfile(p):
+                    trovati.append(p)
+        except OSError:
+            pass
+        return trovati
+
+    def dimentica(self):
+        archivi = self.archivi()
+        if not archivi:
+            messagebox.showinfo(APP, 'Nella cartella di destinazione non c\'è nessun elenco '
+                                     'di video già scaricati.')
+            return
+        if self.busy:
+            messagebox.showwarning(APP, 'Premi prima FERMA.')
+            return
+        n = 0
+        for a in archivi:
+            with open(a, encoding='utf-8', errors='ignore') as fh:
+                n += sum(1 for r in fh if r.strip())
+        if messagebox.askyesno(APP, f'L\'app ricorda {n} video già scaricati nella cartella di '
+                                    f'destinazione ({len(archivi)} elenchi) e non li riscarica.\n\n'
+                                    'Vuoi cancellare questi elenchi? '
+                                    '(I file scaricati NON vengono toccati.)'):
+            try:
+                for a in archivi:
+                    os.remove(a)
+                self.write(f'Elenco dei già scaricati cancellato ({n} video).')
+            except OSError as ex:
+                messagebox.showerror(APP, f'Impossibile cancellare l\'elenco:\n{ex}')
+
+    # ================================================================ brani
+    def mostra_brani(self, eid):
+        self.corrente = eid
+        self.tree.delete(*self.tree.get_children())
+        e = self.trova(eid) if eid is not None else None
+        if e is None:
+            self.lbl_brani.config(text='Clicca un link nella coda per vederne i brani.')
+            return
+        if e['items'] is None:
+            self.lbl_brani.config(text='Brani non ancora disponibili: analisi in attesa o in corso...')
+            return
+        for i, it in enumerate(e['items']):
+            self.tree.insert('', 'end', iid=str(i),
+                             values=(self.simbolo(e, i), it['num'], it['title'], durata(it.get('duration'))))
+        self.aggiorna_conta_brani()
+
+    def simbolo(self, e, i):
+        if i in e['marks']:
+            return e['marks'][i]
+        return '✓' if i in e['checked'] else ''
+
+    def aggiorna_conta_brani(self):
+        e = self.trova(self.corrente) if self.corrente is not None else None
+        if not e or e['items'] is None:
+            return
+        self.lbl_brani.config(text=f'{e["titolo"][:60]}: {len(e["items"])} brani, '
+                                   f'{len(e["checked"])} selezionati')
+
+    def clic_brano(self, ev):
+        e = self.trova(self.corrente) if self.corrente is not None else None
+        iid = self.tree.identify_row(ev.y)
+        if not e or not iid or e['items'] is None:
+            return 'break'
+        if not self.modificabile(e):
+            self.status.config(text='Questo link è in download: per cambiare i brani premi prima FERMA.')
+            return 'break'
+        i = int(iid)
+        if i in e['checked']:
+            e['checked'].discard(i)
+        else:
+            e['checked'].add(i)
+        e['marks'].pop(i, None)
+        if e['stato'] in ('fatto', 'vuoto'):
+            e['stato'], e['esito'] = 'pronto', ''
+            e['sel'] = bool(e['checked'])
+        self.tree.set(iid, 'ok', self.simbolo(e, i))
+        self.aggiorna_conta_brani()
+        self.aggiorna_riga_coda(e)
         return 'break'
 
     def spunta_tutti(self, si):
-        if self.busy:
+        e = self.trova(self.corrente) if self.corrente is not None else None
+        if not e or e['items'] is None or not self.modificabile(e):
             return
-        self.checked = set(range(len(self.items))) if si else set()
+        e['checked'] = set(range(len(e['items']))) if si else set()
+        e['marks'] = {}
+        if e['stato'] in ('fatto', 'vuoto'):
+            e['stato'], e['esito'] = 'pronto', ''
+            e['sel'] = si
         for iid in self.tree.get_children():
             self.tree.set(iid, 'ok', '✓' if si else '')
-        self.aggiorna_conta()
+        self.aggiorna_conta_brani()
+        self.aggiorna_riga_coda(e)
 
-    # ---------------------------------------------------------------- coda messaggi
+    # ================================================================ lavoro
+    def scarica(self):
+        if self.url.get().strip():
+            self.aggiungi()
+        if not self.coda:
+            messagebox.showwarning(APP, 'La coda è vuota: incolla prima uno o più link.')
+            return
+        da_fare = [e for e in self.coda if e['sel'] and e['stato'] in ('nuovo', 'analisi', 'pronto', 'interrotto')]
+        if not da_fare:
+            messagebox.showwarning(APP, 'Nessun link da scaricare: metti la spunta ✓ ai link nella coda.')
+            return
+        try:
+            os.makedirs(self.folder.get(), exist_ok=True)
+        except OSError as ex:
+            messagebox.showerror(APP, f'Cartella non valida:\n{ex}')
+            return
+        self.salva_impostazioni()
+        self.cfg = {
+            'cartella': self.folder.get(), 'separate': self.separate.get(),
+            'numera': self.numera.get(), 'salta': self.salta.get(),
+            'formato': formato_scelto(self.mode.get(), self.quality.get(),
+                                      self.aformat.get(), self.abitrate.get()),
+        }
+        self.modo_scarica = True
+        self.btn_premuto = True
+        self.btn.config(state='disabled')
+        self.avvia_lavoro()
+
+    def avvia_lavoro(self):
+        if self.busy:
+            return                      # il lavoro in corso prende anche i nuovi link
+        self.busy = True
+        self.stop_flag.clear()
+        self.btn_stop.config(state='normal')
+        if self.modo_scarica:
+            self.btn.config(state='disabled')
+        threading.Thread(target=self.lavora, daemon=True).start()
+
+    def ferma(self):
+        if self.busy:
+            self.stop_flag.set()
+            self.btn_stop.config(state='disabled')
+            self.status.config(text='Interruzione in corso...')
+            self.write('FERMA premuto: interrompo...')
+
+    def prossimo(self, condizione):
+        for e in list(self.coda):
+            if condizione(e):
+                return e
+        return None
+
+    def lavora(self):
+        """Gira in un thread separato: analizza i link nuovi e, se richiesto,
+        scarica uno dopo l'altro quelli spuntati (anche quelli aggiunti dopo)."""
+        try:
+            while not self.stop_flag.is_set():
+                e = self.prossimo(lambda x: x['stato'] == 'nuovo')
+                if e:
+                    self.fai_analisi(e)
+                    continue
+                if not self.modo_scarica:
+                    break
+                e = self.prossimo(lambda x: x['sel'] and x['stato'] in ('pronto', 'interrotto'))
+                if e:
+                    self.fai_download(e)
+                    continue
+                break
+        except Exception as ex:
+            self.q.put(('log', 'ERRORE: ' + str(ex)))
+        finally:
+            self.q.put(('fine', None))
+
+    def fai_analisi(self, e):
+        e['stato'] = 'analisi'
+        self.q.put(('entry', e['id']))
+        self.q.put(('status', f'Analisi: {e["url"]}'))
+        try:
+            titolo, items = self.motore.analizza(e['link'], e['tutto'], e['limite'])
+            e['titolo'] = titolo
+            e['checked'] = set(range(len(items)))
+            e['items'] = items
+            e['stato'] = 'pronto' if items else 'vuoto'
+            self.q.put(('log', f'Analizzato "{titolo}": {len(items)} brani.'))
+        except DownloadCancelled:
+            e['stato'] = 'nuovo'
+        except Exception as ex:
+            e['stato'] = 'errore'
+            e['esito'] = str(ex)[:80]
+            e['sel'] = False
+            self.q.put(('log', f'ERRORE analisi {e["url"]}: {ex}'))
+        self.q.put(('entry', e['id']))
+
+    def fai_download(self, e):
+        brani = [e['items'][i] for i in sorted(e['checked']) if i < len(e['items'])]
+        if not brani:
+            e['stato'], e['sel'] = 'vuoto', False
+            self.q.put(('entry', e['id']))
+            return
+        da_fare = [x for x in self.coda if x['sel'] and x['stato'] in ('nuovo', 'pronto', 'interrotto')]
+        n_link = sum(1 for x in self.coda if x.get('fatto_in_sessione')) + 1
+        tot = n_link + len(da_fare) - 1
+        e['stato'], e['esito'], e['marks'] = 'scarica', '', {}
+        self.q.put(('entry', e['id']))
+        self.q.put(('log', f'--- Link {n_link} di {tot}: {e["titolo"]} ({len(brani)} brani)'))
+        ok, err, salt, interrotto = self.motore.scarica(e['id'], e['titolo'], brani, self.cfg, n_link, tot)
+        parti = [f'{ok} scaricati']
+        if salt:
+            parti.append(f'{salt} già presenti')
+        if err:
+            parti.append(f'{err} errori')
+        e['esito'] = ', '.join(parti)
+        if interrotto:
+            e['stato'] = 'interrotto'
+        else:
+            e['stato'], e['sel'] = 'fatto', False
+            e['fatto_in_sessione'] = True
+        self.q.put(('log', f'"{e["titolo"]}": {e["esito"]}' + (' (interrotto)' if interrotto else '')))
+        self.q.put(('entry', e['id']))
+
+    # ================================================================ messaggi
     def poll(self):
         try:
             while True:
@@ -407,242 +907,63 @@ class App(tk.Tk):
                     self.bar['value'] = v
                 elif k == 'status':
                     self.status.config(text=v)
-                elif k == 'items':
-                    items, tutto = v
-                    self._ignora_trace = True
-                    if tutto:
-                        self.contenuto.set('all')
-                    self._ignora_trace = False
-                    self.mostra_elenco(items)
-                    self.analisi_valida = True
+                elif k == 'entry':
+                    e = self.trova(v)
+                    if e:
+                        self.aggiorna_riga_coda(e)
+                        if self.corrente == v:
+                            self.mostra_brani(v)
+                        elif self.corrente is None:
+                            self.mostra_brani(v)
                 elif k == 'riga':
-                    i, simbolo = v
-                    if self.tree.exists(str(i)):
-                        self.tree.set(str(i), 'ok', simbolo)
-                        self.tree.see(str(i))
-                elif k == 'done':
-                    self.busy = False
-                    self.btn.config(state='normal')
-                    self.btn_analizza.config(state='normal')
-                    self.btn_stop.config(state='disabled')
-                    self.status.config(text=v)
+                    eid, idx, sim = v
+                    e = self.trova(eid)
+                    if e is not None:
+                        if sim:
+                            e['marks'][idx] = sim
+                        else:
+                            e['marks'].pop(idx, None)
+                        if self.corrente == eid and self.tree.exists(str(idx)):
+                            self.tree.set(str(idx), 'ok', self.simbolo(e, idx))
+                            self.tree.see(str(idx))
+                elif k == 'fine':
+                    self.fine_lavoro()
         except queue.Empty:
             pass
         self.after(100, self.poll)
 
-    # ---------------------------------------------------------------- avvio lavori
-    def link_effettivo(self):
-        u = self.url.get().strip()
-        c = url_canale(u, self.sezione.get())
-        return (c, True) if c else (u, self.contenuto.get() == 'all')
-
-    def limite_num(self):
-        try:
-            return max(0, int(self.limite.get()))
-        except ValueError:
-            return 0
-
-    def avvia(self, scarica):
-        if self.busy:
-            return
-        u = self.url.get().strip()
-        if not u:
-            messagebox.showwarning(APP, 'Incolla prima un link.')
-            return
-        selezionati = None
-        if scarica and self.analisi_valida:
-            selezionati = [self.items[i] for i in sorted(self.checked)]
-            if not selezionati:
-                messagebox.showwarning(APP, 'Non hai selezionato nessun video nell\'elenco.')
-                return
-        if scarica:
-            try:
-                os.makedirs(self.folder.get(), exist_ok=True)
-            except OSError as e:
-                messagebox.showerror(APP, f'Cartella non valida:\n{e}')
-                return
-        self.salva_impostazioni()
-        self.busy = True
-        self.stop_flag.clear()
-        self.btn.config(state='disabled')
-        self.btn_analizza.config(state='disabled')
-        self.btn_stop.config(state='normal')
+    def fine_lavoro(self):
+        fermato = self.stop_flag.is_set()
+        self.busy = False
+        self.btn.config(state='normal')
+        self.btn_stop.config(state='disabled')
+        scaricava = self.modo_scarica
+        self.modo_scarica = False
+        for e in self.coda:
+            e.pop('fatto_in_sessione', None)
+            if e['stato'] in ('analisi', 'scarica'):      # sicurezza
+                e['stato'] = 'nuovo' if e['items'] is None else 'interrotto'
+            self.aggiorna_riga_coda(e)
         self.bar['value'] = 0
-        link, tutto = self.link_effettivo()
-        cfg = {
-            'link': link, 'tutto': tutto, 'limite': self.limite_num(),
-            'scarica': scarica, 'selezionati': selezionati,
-            'cartella': self.folder.get(), 'sottocartella': self.sottocartella.get(),
-            'numera': self.numera.get(), 'salta': self.salta.get(),
-            'formato': formato_scelto(self.mode.get(), self.quality.get(),
-                                      self.aformat.get(), self.abitrate.get()),
-        }
-        self.write('--- Avvio: ' + link)
-        threading.Thread(target=self.work, args=(cfg,), daemon=True).start()
-
-    def analizza(self):
-        self.avvia(scarica=False)
-
-    def start(self):
-        self.avvia(scarica=True)
-
-    def ferma(self):
-        if self.busy:
-            self.stop_flag.set()
-            self.q.put(('status', 'Interruzione in corso...'))
-
-    # ---------------------------------------------------------------- analisi link
-    def analizza_link(self, link, tutto, limite):
-        o = opzioni_base()
-        o.update({'extract_flat': 'in_playlist', 'skip_download': True,
-                  'noplaylist': not tutto, 'ignoreerrors': True,
-                  'logger': QLogger(self.q), 'noprogress': True})
-        if limite:
-            o['playlistend'] = limite
-        risultati, visti = [], set()
-        with yt_dlp.YoutubeDL(o) as y:
-            info = y.extract_info(link, download=False)
-            if not info:
-                raise RuntimeError('Nessun video trovato a questo link.')
-            self.raccogli(y, info, None, risultati, visti, 0, limite, link)
-        for n, it in enumerate(risultati, 1):
-            it['num'] = n
-        return risultati
-
-    def raccogli(self, y, info, gruppo, out, visti, livello, limite, link):
-        if self.stop_flag.is_set():
-            raise DownloadCancelled('Interrotto')
-        tipo = info.get('_type', 'video')
-        if tipo in ('playlist', 'multi_video') and info.get('entries') is not None:
-            titolo = info.get('title') or info.get('uploader') or info.get('id') or 'Playlist'
-            g = gruppo or titolo
-            self.q.put(('status', f'Analisi: {titolo}...'))
-            for e in info['entries']:
-                if limite and len(out) >= limite:
-                    return
-                if not e:
-                    continue
-                annidata = (e.get('_type') == 'playlist'
-                            or (e.get('ie_key') == 'YoutubeTab' and livello < 2))
-                if annidata:
-                    sub = e if e.get('entries') is not None else y.extract_info(e.get('url'), download=False)
-                    if sub:
-                        self.raccogli(y, sub, g, out, visti, livello + 1, limite, link)
-                    continue
-                url = e.get('webpage_url') or e.get('url') or e.get('original_url')
-                if not url or url in visti:
-                    continue
-                visti.add(url)
-                out.append({'url': url, 'title': e.get('title') or url,
-                            'duration': e.get('duration'), 'group': g})
+        if fermato:
+            self.status.config(text='Fermato. Premi SCARICA LA CODA per riprendere.')
+            self.write('Lavoro fermato.')
+        elif scaricava:
+            self.status.config(text='Coda completata.')
+            self.write('Coda completata. Cartella: ' + (self.cfg or {}).get('cartella', ''))
         else:
-            url = info.get('webpage_url') or info.get('original_url') or link
-            if url not in visti:
-                visti.add(url)
-                out.append({'url': url, 'title': info.get('title') or url,
-                            'duration': info.get('duration'), 'group': None})
+            self.status.config(text='Analisi completata: scegli i brani e premi SCARICA LA CODA.')
+        self.stop_flag.clear()
+        # link aggiunti (o SCARICA premuto) proprio mentre il lavoro finiva: riparte
+        if not fermato:
+            dl = (scaricava or self.cfg is not None and self.btn_premuto) and any(
+                e['sel'] and e['stato'] in ('nuovo', 'pronto', 'interrotto') for e in self.coda)
+            if dl or any(e['stato'] == 'nuovo' for e in self.coda):
+                self.modo_scarica = bool(dl)
+                self.avvia_lavoro()
+        self.btn_premuto = False
 
-    # ---------------------------------------------------------------- download
-    def hook(self, d):
-        if self.stop_flag.is_set():
-            raise DownloadCancelled('Interrotto dall\'utente')
-        self.scaricato = True
-        if d['status'] == 'downloading':
-            tot = d.get('total_bytes') or d.get('total_bytes_estimate')
-            if tot:
-                self.q.put(('pct', d['downloaded_bytes'] * 100 / tot))
-            sp = d.get('speed')
-            s = self.prefisso
-            if tot:
-                s += f'  {d.get("downloaded_bytes", 0) * 100 / tot:.0f}%'
-            if sp:
-                s += f'  ({sp / 1048576:.1f} MB/s)'
-            self.q.put(('status', s))
-        elif d['status'] == 'finished':
-            self.q.put(('pct', 100))
-            self.q.put(('status', self.prefisso + '  elaborazione file...'))
-
-    def opzioni_download(self, cfg, cartella, nome):
-        o = opzioni_base()
-        o.update({
-            'outtmpl': os.path.join(cartella, nome),
-            'noplaylist': True,
-            'logger': QLogger(self.q),
-            'progress_hooks': [self.hook],
-            'noprogress': True,
-            'restrictfilenames': False,
-            'windowsfilenames': True,
-            'ignoreerrors': True,
-            'retries': 5,
-            'fragment_retries': 5,
-            'concurrent_fragment_downloads': 4,
-        })
-        if cfg['salta']:
-            o['download_archive'] = os.path.join(cfg['cartella'], ARCHIVE_NAME)
-        o.update(cfg['formato'])
-        return o
-
-    def work(self, cfg):
-        try:
-            items = cfg['selezionati']
-            if items is None:
-                self.q.put(('status', 'Analisi del link in corso...'))
-                items = self.analizza_link(cfg['link'], cfg['tutto'], cfg['limite'])
-                self.q.put(('items', (items, len(items) > 1)))
-                self.q.put(('log', f'Trovati {len(items)} video.'))
-                if not cfg['scarica']:
-                    self.q.put(('done', f'Analisi completata: {len(items)} video trovati. '
-                                        'Togli la spunta a quelli che non vuoi e premi SCARICA.'))
-                    return
-            totale = len(items)
-            if not totale:
-                self.q.put(('done', 'Nessun video da scaricare.'))
-                return
-            ok = errori = saltati = 0
-            for pos, it in enumerate(items, 1):
-                if self.stop_flag.is_set():
-                    break
-                idx = it['num'] - 1
-                self.q.put(('riga', (idx, '⏳')))
-                cartella = cfg['cartella']
-                if cfg['sottocartella'] and it.get('group') and totale > 1:
-                    cartella = os.path.join(cartella, nome_cartella(it['group']))
-                nome = '%(title).150B [%(id)s].%(ext)s'
-                if cfg['numera'] and totale > 1:
-                    nome = f'{it["num"]:03d} - ' + nome
-                self.prefisso = f'Video {pos} di {totale}'
-                self.scaricato = False
-                self.q.put(('pct', 0))
-                self.q.put(('status', self.prefisso))
-                self.q.put(('log', f'[{pos}/{totale}] {it["title"]}'))
-                with yt_dlp.YoutubeDL(self.opzioni_download(cfg, cartella, nome)) as y:
-                    rc = y.download([it['url']])
-                if rc:
-                    errori += 1
-                    self.q.put(('riga', (idx, '✗')))
-                elif not self.scaricato:
-                    saltati += 1
-                    self.q.put(('riga', (idx, '=')))
-                else:
-                    ok += 1
-                    self.q.put(('riga', (idx, '✔')))
-            gia = f', {saltati} già presenti' if saltati else ''
-            if self.stop_flag.is_set():
-                msg = f'Interrotto. Scaricati {ok} di {totale}{gia}.'
-            elif errori:
-                msg = f'Finito: {ok} scaricati{gia}, {errori} con errori (vedi il registro).'
-            else:
-                msg = f'Completato: {ok} file salvati{gia}.'
-            self.q.put(('log', msg + ' Cartella: ' + cfg['cartella']))
-            self.q.put(('done', msg))
-        except DownloadCancelled:
-            self.q.put(('log', 'Operazione interrotta.'))
-            self.q.put(('done', 'Interrotto'))
-        except Exception as e:
-            self.q.put(('log', 'ERRORE: ' + str(e)))
-            self.q.put(('done', 'Errore (vedi il registro)'))
-
-    # ---------------------------------------------------------------- impostazioni
+    # ================================================================ impostazioni
     def carica_impostazioni(self):
         try:
             with open(SETTINGS_FILE, encoding='utf-8') as fh:
@@ -653,7 +974,7 @@ class App(tk.Tk):
     def salva_impostazioni(self):
         cfg = {k: getattr(self, k).get() for k in (
             'sezione', 'mode', 'quality', 'aformat', 'abitrate', 'folder',
-            'sottocartella', 'numera', 'salta')}
+            'separate', 'numera', 'salta')}
         try:
             with open(SETTINGS_FILE, 'w', encoding='utf-8') as fh:
                 json.dump(cfg, fh, ensure_ascii=False, indent=1)
@@ -661,6 +982,8 @@ class App(tk.Tk):
             pass
 
     def chiudi(self):
+        if self.busy and not messagebox.askyesno(APP, 'C\'è un lavoro in corso. Vuoi chiudere lo stesso?'):
+            return
         self.stop_flag.set()
         self.salva_impostazioni()
         self.destroy()
