@@ -1,21 +1,27 @@
-# SirJoe Downloader 2.0
+# SirJoe Downloader 2.1
 
 Scarica **video completi** o **solo audio** da YouTube (singoli video, **playlist intere**, **canali interi**)
 e da tutti i siti supportati da yt-dlp (Facebook, Instagram, TikTok, X, Vimeo, Twitch, SoundCloud...).
-Per Windows e Mac (Intel).
+Per Windows (la versione Mac Intel si compila solo su richiesta).
+
+## Novità 2.1
+- **Coda fino a 10 link**: incollali anche tutti insieme, vengono analizzati e scaricati in automatico uno dopo l'altro.
+- Per ogni link (playlist, canale o video) scegli i **brani da scaricare**.
+- **Una cartella separata per ogni link** nella cartella di destinazione.
+- **FERMA** interrompe subito, anche durante l'analisi; con SCARICA LA CODA si riprende.
+- **Svuota coda**, **Togli i completati** e **Dimentica i già scaricati**.
 
 ## Come si usa
-1. Incolla il link (video, playlist o canale, es. `https://www.youtube.com/@nomecanale`).
-2. Scegli **Solo questo video** oppure **Tutta la playlist / tutto il canale**.
-   Per i canali YouTube scegli la sezione: Video, Shorts, Dirette o Tutto il canale.
+1. Incolla uno o più link (video, playlist o canale) e premi **Aggiungi alla coda**.
+2. Ogni link viene analizzato da solo: clicca sulla riga per vedere i brani e togli la spunta a quelli che non vuoi.
+   Clic sul ✓ della coda per escludere un intero link.
 3. Scegli il formato: **Video completo**, **Solo audio** (mp3, m4a, opus, wav) o Solo video.
-4. *(Facoltativo)* Premi **Analizza link**: compare l'elenco dei video, togli la spunta a quelli che non vuoi.
-5. Premi **SCARICA**. Con **FERMA** puoi interrompere.
+4. Premi **SCARICA LA CODA**. Con **FERMA** puoi interrompere.
 
-Opzioni: sottocartella col nome della playlist/canale, numerazione dei file,
+Opzioni: cartella separata per ogni link, numerazione dei file,
 "salta i video già scaricati" (utile per aggiornare un canale scaricando solo i nuovi video).
 
 ## Compilare
-Le versioni Windows (.exe) e Mac (.app) vengono create da GitHub Actions:
+La versione Windows (.exe) viene creata da GitHub Actions (per il Mac: avvio manuale con l'opzione "Compila anche la versione per Mac"):
 crea un tag `vX.Y.Z` e invialo (`git tag v2.0.0 && git push --tags`), oppure avvia il workflow a mano dalla scheda Actions. Ogni mese si ricompila da solo con yt-dlp aggiornato.
 La Release viene pubblicata in automatico e restano solo le ultime 2.
