@@ -9,6 +9,9 @@ Per Windows (la versione Mac Intel si compila solo su richiesta).
   per canzone o cantante (o i più popolari se lasci vuoto). Scarta in automatico i video che non sono karaoke
   e le raccolte lunghe. Scegli i risultati (tutti o uno per uno) e inviali **direttamente al download**,
   come video karaoke con il testo o come base mp3. Finiscono in una cartella "Karaoke - ...".
+- **Niente doppioni**: un solo elenco dei già scaricati per tutta la cartella di destinazione.
+  Un video già scaricato in qualsiasi sottocartella non viene riscaricato; nell'elenco dei brani
+  compare senza spunta con il segno "=", e la ricerca karaoke nasconde quelli già scaricati o già in coda.
 
 ## Novità 2.1
 - **Coda fino a 10 link**: incollali anche tutti insieme, vengono analizzati e scaricati in automatico uno dopo l'altro.
