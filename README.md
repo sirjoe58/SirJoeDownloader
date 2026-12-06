@@ -9,6 +9,9 @@ Per Windows (la versione Mac Intel si compila solo su richiesta).
   per canzone o cantante (o i più popolari se lasci vuoto). Scarta in automatico i video che non sono karaoke
   e le raccolte lunghe. Scegli i risultati (tutti o uno per uno) e inviali **direttamente al download**,
   come video karaoke con il testo o come base mp3. Finiscono in una cartella "Karaoke - ...".
+- **Catalogazione automatica** ("Cataloga in cartelle"): una cartella per ogni link, oppure **per artista**,
+  **per genere** o **per genere e poi artista**. L'artista viene dal titolo del video o dal canale,
+  il genere dal catalogo musicale gratuito di iTunes. I karaoke finiscono nella cartella "Karaoke", divisi allo stesso modo.
 - **Niente doppioni**: un solo elenco dei già scaricati per tutta la cartella di destinazione.
   Un video già scaricato in qualsiasi sottocartella non viene riscaricato; nell'elenco dei brani
   compare senza spunta con il segno "=", e la ricerca karaoke nasconde quelli già scaricati o già in coda.

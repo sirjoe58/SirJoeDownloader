@@ -6,6 +6,8 @@ canali interi) e da tutti i siti supportati da yt-dlp
 (Facebook, Instagram, TikTok, X, Vimeo, Dailymotion, Twitch, SoundCloud...).
 
 Novita' 2.2:
+- catalogazione automatica in cartelle per artista e/o genere
+  (artista dal titolo o dal canale, genere dal catalogo musicale iTunes)
 - ricerca automatica di video karaoke (italiani, stranieri o tutti), da
   selezionare tutti o uno per uno e inviare direttamente al download
 
@@ -24,6 +26,8 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.parse
+import urllib.request
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -141,6 +145,106 @@ def nome_cartella(testo):
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '-', testo or 'Download')
     s = re.sub(r'\s+', ' ', s).strip(' .-')
     return (s or 'Download')[:100].replace('%', '%%')
+
+
+# Catalogazione in cartelle
+CATALOGHI = {
+    'Una cartella per ogni link': 'link',
+    'Per artista': 'artista',
+    'Per genere': 'genere',
+    'Per genere e poi artista': 'genere_artista',
+}
+ARTISTA_IGNOTO = 'Artista sconosciuto'
+GENERE_IGNOTO = 'Altro'
+_RUMORE_PAR = re.compile(
+    r'\s*[\(\[\{][^\)\]\}]*?(official|ufficiale|video|audio|lyric|testo|karaoke|\bbase\b|'
+    r'\bhd\b|\b4k\b|live|remaster|version|versione|instrumental|strumentale|clip|'
+    r'visuali[sz]er|explicit|with lyrics|con testo|sing ?along)[^\)\]\}]*[\)\]\}]', re.I)
+_RUMORE_PAROLE = re.compile(
+    r'\b(karaoke( version)?|base musicale|base karaoke|official (music )?video|video ufficiale|'
+    r'lyrics?|con testo|testo)\b', re.I)
+_SEPARATORI = (' - ', ' – ', ' — ', ' | ', ' ~ ', ': ')
+_cache_itunes = {}
+
+
+def pulisci_titolo(t):
+    t = _RUMORE_PAR.sub('', t or '')
+    t = _RUMORE_PAROLE.sub('', t)
+    t = re.sub(r'\s+', ' ', t)
+    return t.strip(' -–—|~:')
+
+
+def artista_e_brano(titolo, canale=''):
+    """Ricava (artista, brano) dal titolo del video, altrimenti dal canale."""
+    t = pulisci_titolo(titolo)
+    for sep in _SEPARATORI:
+        if sep in t:
+            a, b = t.split(sep, 1)
+            a, b = a.strip(' -'), pulisci_titolo(b)
+            if a and b and len(a) <= 60:
+                return a, b
+    can = re.sub(r'(\s*-\s*Topic|VEVO|\s+Official|\s+Ufficiale)$', '', canale or '', flags=re.I).strip()
+    if re.search(r'karaoke|basi|base musicale|sing king|lyrics', can, re.I):
+        can = ''                                # canali karaoke: non sono l'artista
+    return (can or None), t
+
+
+def cerca_itunes(artista, brano, timeout=8):
+    """Chiede al catalogo musicale iTunes (gratuito) artista e genere di un brano.
+    Restituisce (artista, genere) oppure (None, None)."""
+    termine = f'{artista or ""} {brano or ""}'.strip()
+    if not termine:
+        return None, None
+    if termine.lower() in _cache_itunes:
+        return _cache_itunes[termine.lower()]
+    risultato = (None, None)
+    try:
+        url = 'https://itunes.apple.com/search?' + urllib.parse.urlencode(
+            {'term': termine[:120], 'entity': 'song', 'limit': 8, 'country': 'IT'})
+        contesto = None
+        try:
+            import certifi, ssl
+            contesto = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            pass
+        req = urllib.request.Request(url, headers={'User-Agent': f'{APP}/{VERSION}'})
+        with urllib.request.urlopen(req, timeout=timeout, context=contesto) as r:
+            dati = json.loads(r.read().decode('utf-8', 'ignore'))
+        brani = dati.get('results') or []
+        norm = lambda x: re.sub(r'[^0-9a-z]', '', (x or '').lower())
+        scelto = None
+        if artista:
+            a = norm(artista)
+            scelto = next((x for x in brani if a and (a in norm(x.get('artistName'))
+                                                      or norm(x.get('artistName')) in a)), None)
+        if scelto is None and brani and not artista:
+            scelto = brani[0]
+        if scelto:
+            risultato = (scelto.get('artistName'), scelto.get('primaryGenreName'))
+        elif brani and brano:
+            # artista non trovato ma la canzone si': teniamo solo il genere
+            b = norm(brano)
+            stesso = next((x for x in brani if b and b in norm(x.get('trackName'))), None)
+            if stesso:
+                risultato = (None, stesso.get('primaryGenreName'))
+    except Exception:
+        pass
+    _cache_itunes[termine.lower()] = risultato
+    return risultato
+
+
+def cartelle_catalogo(modo, titolo, canale='', artista_yt=None, genere_yt=None):
+    """Sottocartelle (lista) in cui catalogare un brano."""
+    artista, brano = artista_e_brano(titolo, canale)
+    artista = artista_yt or artista
+    art_it, gen_it = cerca_itunes(artista, brano)
+    artista = art_it or artista or ARTISTA_IGNOTO
+    genere = gen_it or genere_yt or GENERE_IGNOTO
+    if modo == 'artista':
+        return [artista]
+    if modo == 'genere':
+        return [genere]
+    return [genere, artista]
 
 
 def chiave_video(e):
@@ -308,7 +412,9 @@ class Motore:
                     continue
                 visti.add(url)
                 out.append({'url': url, 'title': e.get('title') or url,
-                            'duration': e.get('duration'), 'chiave': chiave_video(e)})
+                            'duration': e.get('duration'), 'chiave': chiave_video(e),
+                            'channel': e.get('channel') or e.get('uploader') or '',
+                            'artist': e.get('artist') or e.get('creator')})
         else:
             url = info.get('webpage_url') or info.get('original_url') or link
             if url not in visti:
@@ -410,10 +516,15 @@ class Motore:
 
     def scarica(self, eid, titolo, brani, cfg, n_link, tot_link):
         """Scarica i brani scelti di un link. Restituisce (ok, errori, saltati, interrotto)."""
-        cartella = cfg['cartella']
-        if cfg['separate']:
-            cartella = os.path.join(cartella, nome_cartella(titolo))
+        modo = cfg.get('catalogo', 'link')
+        base = cfg['cartella']
+        if cfg.get('karaoke') and modo != 'link':
+            base = os.path.join(base, 'Karaoke')       # i karaoke restano a parte
+        cartella = base
+        if modo == 'link' and cfg['separate']:
+            cartella = os.path.join(base, nome_cartella(titolo))
         os.makedirs(cartella, exist_ok=True)
+        gia = gia_scaricati(cfg['cartella']) if (cfg['salta'] and modo != 'link') else set()
         totale = len(brani)
         ok = errori = saltati = 0
         try:
@@ -422,7 +533,14 @@ class Motore:
                 idx = it['num'] - 1
                 self.q.put(('riga', (eid, idx, '⏳')))
                 nome = '%(title).150B [%(id)s].%(ext)s'
-                if cfg['numera'] and totale > 1:
+                dove = cartella
+                if modo != 'link':
+                    if not (it.get('chiave') and it['chiave'] in gia):   # gia' scaricato: niente ricerca
+                        self.q.put(('status', f'Riconosco artista e genere: {it["title"][:60]}'))
+                        sotto = cartelle_catalogo(modo, it['title'], it.get('channel', ''), it.get('artist'))
+                        dove = os.path.join(base, *[nome_cartella(x) for x in sotto])
+                        self.q.put(('log', f'  → cartella: {os.path.join(*sotto)}'))
+                elif cfg['numera'] and totale > 1:
                     nome = f'{it["num"]:03d} - ' + nome
                 self.prefisso = f'Link {n_link} di {tot_link} · brano {pos} di {totale}'
                 self.scaricato = False
@@ -430,7 +548,7 @@ class Motore:
                 self.q.put(('status', self.prefisso))
                 self.q.put(('log', f'[{pos}/{totale}] {it["title"]}'))
                 try:
-                    with yt_dlp.YoutubeDL(self.opzioni(cfg, cartella, nome)) as y:
+                    with yt_dlp.YoutubeDL(self.opzioni(cfg, dove, nome)) as y:
                         rc = y.download([it['url']])
                 except DownloadCancelled:
                     self.q.put(('riga', (eid, idx, '')))
@@ -457,7 +575,7 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(f'{APP} {VERSION}')
-        self.geometry('980x880')
+        self.geometry('980x910')
         self.minsize(880, 700)
         self.q = queue.Queue()
         self.stop_flag = threading.Event()
@@ -483,6 +601,8 @@ class App(tk.Tk):
         self.separate = tk.BooleanVar(value=cfg.get('separate', True))
         self.numera = tk.BooleanVar(value=cfg.get('numera', True))
         self.salta = tk.BooleanVar(value=cfg.get('salta', True))
+        cat = cfg.get('catalogo', 'Una cartella per ogni link')
+        self.catalogo = tk.StringVar(value=cat if cat in CATALOGHI else 'Una cartella per ogni link')
         self.salta_attivo = self.salta.get()
         self.salta.trace_add('write', lambda *a: setattr(self, 'salta_attivo', self.salta.get()))
 
@@ -607,6 +727,13 @@ class App(tk.Tk):
         ttk.Checkbutton(ob, text='Salta i video già scaricati', variable=self.salta).pack(side='left')
         ttk.Button(ob, text='Dimentica i già scaricati', command=self.dimentica).pack(side='left', padx=10)
 
+        cr = ttk.Frame(f)
+        cr.pack(fill='x', **pad)
+        ttk.Label(cr, text='Cataloga in cartelle:').pack(side='left')
+        ttk.Combobox(cr, textvariable=self.catalogo, state='readonly', width=26,
+                     values=list(CATALOGHI)).pack(side='left', padx=6)
+        ttk.Label(cr, text='(artista e genere vengono riconosciuti in automatico)').pack(side='left')
+
         fr = ttk.Frame(f)
         fr.pack(fill='x', **pad)
         ttk.Label(fr, text='Cartella di destinazione:').pack(side='left')
@@ -725,7 +852,7 @@ class App(tk.Tk):
             self.mostra_brani(self.coda[0]['id'])
         self.avvia_lavoro()               # analisi automatica
 
-    def aggiungi_preparato(self, titolo, items, formato=None):
+    def aggiungi_preparato(self, titolo, items, formato=None, karaoke=False):
         """Mette in coda un elenco di video gia' pronto (es. risultati karaoke)."""
         if len(self.coda) >= MAX_CODA:
             messagebox.showwarning(APP, f'La coda è piena ({MAX_CODA} link). '
@@ -735,7 +862,7 @@ class App(tk.Tk):
         e = {'id': self.prossimo_id, 'url': f'karaoke:{self.prossimo_id}', 'link': None,
              'tutto': True, 'limite': 0, 'titolo': titolo, 'items': items,
              'checked': set(range(len(items))), 'marks': {}, 'sel': True,
-             'stato': 'pronto', 'esito': '', 'formato': formato}
+             'stato': 'pronto', 'esito': '', 'formato': formato, 'karaoke': karaoke}
         self.prossimo_id += 1
         self.coda.append(e)
         self.tcoda.insert('', 'end', iid=str(e['id']))
@@ -954,6 +1081,7 @@ class App(tk.Tk):
         self.cfg = {
             'cartella': self.folder.get(), 'separate': self.separate.get(),
             'numera': self.numera.get(), 'salta': self.salta.get(),
+            'catalogo': CATALOGHI.get(self.catalogo.get(), 'link'),
             'formato': formato_scelto(self.mode.get(), self.quality.get(),
                                       self.aformat.get(), self.abitrate.get()),
         }
@@ -1049,6 +1177,7 @@ class App(tk.Tk):
         cfg = dict(self.cfg)
         if e.get('formato'):                 # es. karaoke: formato scelto nella ricerca
             cfg['formato'] = e['formato']
+        cfg['karaoke'] = bool(e.get('karaoke'))
         ok, err, salt, interrotto = self.motore.scarica(e['id'], e['titolo'], brani, cfg, n_link, tot)
         parti = [f'{ok} scaricati']
         if salt:
@@ -1142,7 +1271,7 @@ class App(tk.Tk):
     def salva_impostazioni(self):
         cfg = {k: getattr(self, k).get() for k in (
             'sezione', 'mode', 'quality', 'aformat', 'abitrate', 'folder',
-            'separate', 'numera', 'salta')}
+            'separate', 'numera', 'salta', 'catalogo')}
         try:
             with open(SETTINGS_FILE, 'w', encoding='utf-8') as fh:
                 json.dump(cfg, fh, ensure_ascii=False, indent=1)
@@ -1377,7 +1506,7 @@ class FinestraKaraoke(tk.Toplevel):
         testo = self.testo.get().strip()
         tipo = {'italiani': 'italiani', 'stranieri': 'stranieri', 'tutti': 'italiani e stranieri'}[self.tipo.get()]
         titolo = f'Karaoke - {testo}' if testo else f'Karaoke {tipo}'
-        if not a.aggiungi_preparato(titolo, scelti, formato):
+        if not a.aggiungi_preparato(titolo, scelti, formato, karaoke=True):
             return
         if self.subito.get():
             a.scarica()
