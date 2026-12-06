@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-SirJoe Downloader 2.1
+SirJoe Downloader 2.2
 Scarica video o solo audio da YouTube (video singoli, playlist intere,
 canali interi) e da tutti i siti supportati da yt-dlp
 (Facebook, Instagram, TikTok, X, Vimeo, Dailymotion, Twitch, SoundCloud...).
+
+Novita' 2.2:
+- ricerca automatica di video karaoke (italiani, stranieri o tutti), da
+  selezionare tutti o uno per uno e inviare direttamente al download
 
 Novita' 2.1:
 - coda fino a 10 link, scaricati in automatico uno dopo l'altro
@@ -27,7 +31,7 @@ import yt_dlp
 from yt_dlp.utils import DownloadCancelled
 
 APP = 'SirJoe Downloader'
-VERSION = '2.1'
+VERSION = '2.2'
 IS_WIN = sys.platform.startswith('win')
 IS_MAC = sys.platform == 'darwin'
 SETTINGS_FILE = os.path.join(os.path.expanduser('~'), '.sirjoe_downloader.json')
@@ -49,6 +53,26 @@ YT_CANALE_RE = re.compile(
     r'(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+))'
     r'(?:/([^/?#]*))?', re.I)
 URL_RE = re.compile(r'https?://[^\s<>"\']+', re.I)
+
+# Ricerca karaoke
+KARAOKE_TIPI = {'italiani': 'Italiano', 'stranieri': 'Straniero'}
+KARAOKE_PAROLE = re.compile(
+    r'karaoke|\bbase\b|basi musicali|base musicale|instrumental|strumentale|'
+    r'sing ?-?along|backing track|minus one', re.I)
+KARAOKE_MAX_SEC = 15 * 60          # oltre: di solito sono raccolte
+
+
+def query_karaoke(testo, tipo):
+    """Le ricerche YouTube da fare per un tipo di karaoke."""
+    t = (testo or '').strip()
+    if tipo == 'italiani':
+        if t:
+            return [f'{t} karaoke italiano', f'{t} base karaoke con testo']
+        return ['karaoke canzoni italiane', 'basi karaoke italiane con testo']
+    if t:
+        return [f'{t} karaoke version', f'{t} karaoke with lyrics']
+    return ['karaoke songs english', 'best karaoke songs with lyrics']
+
 
 STATI = {
     'nuovo': 'In attesa di analisi',
@@ -117,6 +141,54 @@ def nome_cartella(testo):
     s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', '-', testo or 'Download')
     s = re.sub(r'\s+', ' ', s).strip(' .-')
     return (s or 'Download')[:100].replace('%', '%%')
+
+
+def chiave_video(e):
+    """Chiave con cui yt-dlp ricorda un video gia' scaricato (es. 'youtube abc123')."""
+    vid = e.get('id')
+    ie = e.get('ie_key') or e.get('extractor_key')
+    if not ie and vid and 'youtu' in (e.get('url') or e.get('webpage_url') or ''):
+        ie = 'Youtube'
+    return f'{ie.lower()} {vid}' if vid and ie else None
+
+
+def archivi_in(base):
+    """Tutti gli elenchi dei gia' scaricati nella cartella e nelle sue sottocartelle."""
+    trovati = []
+    try:
+        for nome in [''] + sorted(os.listdir(base)):
+            p = os.path.join(base, nome, ARCHIVE_NAME)
+            if os.path.isfile(p):
+                trovati.append(p)
+    except OSError:
+        pass
+    return trovati
+
+
+def gia_scaricati(base):
+    """Insieme delle chiavi dei video gia' scaricati in tutta la cartella di destinazione."""
+    chiavi = set()
+    for a in archivi_in(base):
+        try:
+            with open(a, encoding='utf-8', errors='ignore') as fh:
+                chiavi.update(r.strip() for r in fh if r.strip())
+        except OSError:
+            pass
+    return chiavi
+
+
+def unisci_archivi(base):
+    """Riunisce in un solo elenco (nella cartella principale) quelli delle sottocartelle,
+    cosi' un video gia' scaricato in qualsiasi cartella non viene riscaricato."""
+    chiavi = gia_scaricati(base)
+    if not chiavi:
+        return
+    principale = os.path.join(base, ARCHIVE_NAME)
+    try:
+        with open(principale, 'w', encoding='utf-8') as fh:
+            fh.write('\n'.join(sorted(chiavi)) + '\n')
+    except OSError:
+        pass
 
 
 def durata(sec):
@@ -236,13 +308,63 @@ class Motore:
                     continue
                 visti.add(url)
                 out.append({'url': url, 'title': e.get('title') or url,
-                            'duration': e.get('duration')})
+                            'duration': e.get('duration'), 'chiave': chiave_video(e)})
         else:
             url = info.get('webpage_url') or info.get('original_url') or link
             if url not in visti:
                 visti.add(url)
                 out.append({'url': url, 'title': info.get('title') or url,
-                            'duration': info.get('duration')})
+                            'duration': info.get('duration'), 'chiave': chiave_video(info)})
+
+    # ------------------------------------------------------------ karaoke
+    def cerca_karaoke(self, testo, tipi, quanti, solo_karaoke=True, no_lunghi=True, escludi=None):
+        """Cerca video karaoke su YouTube. tipi: lista di 'italiani'/'stranieri'.
+        Restituisce un elenco di video (al massimo 'quanti' per tipo)."""
+        o = opzioni_base()
+        o.update({'extract_flat': True, 'skip_download': True, 'ignoreerrors': True,
+                  'logger': QLogger(self.q, self.stop), 'noprogress': True})
+        per_tipo = {}
+        visti = set()
+        escludi = escludi or set()
+        self.esclusi = 0
+        with yt_dlp.YoutubeDL(o) as y:
+            for tipo in tipi:
+                trovati = []
+                for ricerca in query_karaoke(testo, tipo):
+                    self.controlla()
+                    self.q.put(('status', f'Cerco: {ricerca}...'))
+                    info = y.extract_info(f'ytsearch{quanti * 2}:{ricerca}', download=False) or {}
+                    for e in info.get('entries') or []:
+                        if not e:
+                            continue
+                        url = e.get('url') or e.get('webpage_url')
+                        if e.get('id') and not (url or '').startswith('http'):
+                            url = 'https://www.youtube.com/watch?v=' + e['id']
+                        titolo = e.get('title') or ''
+                        dur = e.get('duration')
+                        if not url or url in visti:
+                            continue
+                        if solo_karaoke and not KARAOKE_PAROLE.search(titolo):
+                            continue
+                        if no_lunghi and dur and dur > KARAOKE_MAX_SEC:
+                            continue
+                        chiave = chiave_video(e)
+                        visti.add(url)
+                        if url in escludi or (chiave and chiave in escludi):
+                            self.esclusi += 1          # gia' scaricato o gia' in coda
+                            continue
+                        trovati.append({'url': url, 'title': titolo or url, 'duration': dur, 'chiave': chiave,
+                                        'channel': e.get('channel') or e.get('uploader') or '',
+                                        'tipo': KARAOKE_TIPI[tipo]})
+                per_tipo[tipo] = trovati[:quanti]
+        # con "tutti" alterna italiani e stranieri
+        risultati = []
+        liste = [per_tipo[t] for t in tipi]
+        for i in range(max((len(x) for x in liste), default=0)):
+            for x in liste:
+                if i < len(x):
+                    risultati.append(x[i])
+        return risultati
 
     # ------------------------------------------------------------ download
     def hook(self, d):
@@ -281,8 +403,8 @@ class Motore:
             'fragment_retries': 5,
             'concurrent_fragment_downloads': 4,
         })
-        if cfg['salta']:   # elenco dei gia' scaricati, uno per ogni cartella
-            o['download_archive'] = os.path.join(cartella, ARCHIVE_NAME)
+        if cfg['salta']:   # un solo elenco dei gia' scaricati per tutta la destinazione
+            o['download_archive'] = os.path.join(cfg['cartella'], ARCHIVE_NAME)
         o.update(cfg['formato'])
         return o
 
@@ -361,7 +483,11 @@ class App(tk.Tk):
         self.separate = tk.BooleanVar(value=cfg.get('separate', True))
         self.numera = tk.BooleanVar(value=cfg.get('numera', True))
         self.salta = tk.BooleanVar(value=cfg.get('salta', True))
+        self.salta_attivo = self.salta.get()
+        self.salta.trace_add('write', lambda *a: setattr(self, 'salta_attivo', self.salta.get()))
 
+        self.dest = self.folder.get()
+        self.folder.trace_add('write', lambda *a: setattr(self, 'dest', self.folder.get()))
         self.costruisci_finestra()
         self.mode.trace_add('write', lambda *a: self.aggiorna_stato_formati())
         self.aggiorna_stato_formati()
@@ -386,6 +512,7 @@ class App(tk.Tk):
         e.bind('<Return>', lambda ev: self.aggiungi())
         ttk.Button(row, text='Incolla', command=self.incolla).pack(side='left', padx=(6, 0))
         ttk.Button(row, text='Aggiungi alla coda', command=self.aggiungi).pack(side='left', padx=(6, 0))
+        ttk.Button(row, text='🎤 Cerca karaoke...', command=self.apri_karaoke).pack(side='left', padx=(6, 0))
 
         # --- opzioni nuovi link + formato, affiancati
         two = ttk.Frame(f)
@@ -598,6 +725,33 @@ class App(tk.Tk):
             self.mostra_brani(self.coda[0]['id'])
         self.avvia_lavoro()               # analisi automatica
 
+    def aggiungi_preparato(self, titolo, items, formato=None):
+        """Mette in coda un elenco di video gia' pronto (es. risultati karaoke)."""
+        if len(self.coda) >= MAX_CODA:
+            messagebox.showwarning(APP, f'La coda è piena ({MAX_CODA} link). '
+                                        'Togli i completati o svuota la coda.')
+            return False
+        items = [dict(it, num=n) for n, it in enumerate(items, 1)]
+        e = {'id': self.prossimo_id, 'url': f'karaoke:{self.prossimo_id}', 'link': None,
+             'tutto': True, 'limite': 0, 'titolo': titolo, 'items': items,
+             'checked': set(range(len(items))), 'marks': {}, 'sel': True,
+             'stato': 'pronto', 'esito': '', 'formato': formato}
+        self.prossimo_id += 1
+        self.coda.append(e)
+        self.tcoda.insert('', 'end', iid=str(e['id']))
+        self.aggiorna_riga_coda(e)
+        self.tcoda.selection_set(str(e['id']))
+        self.mostra_brani(e['id'])
+        self.write(f'In coda: "{titolo}" ({len(items)} video).')
+        return True
+
+    def apri_karaoke(self):
+        if getattr(self, 'karaoke', None) is not None and self.karaoke.winfo_exists():
+            self.karaoke.lift()
+            self.karaoke.focus_force()
+            return
+        self.karaoke = FinestraKaraoke(self)
+
     def aggiorna_riga_coda(self, e):
         iid = str(e['id'])
         if not self.tcoda.exists(iid):
@@ -678,16 +832,17 @@ class App(tk.Tk):
             self.write('Coda svuotata.')
 
     def archivi(self):
-        base = self.folder.get()
-        trovati = []
-        try:
-            for nome in [''] + sorted(os.listdir(base)):
-                p = os.path.join(base, nome, ARCHIVE_NAME)
-                if os.path.isfile(p):
-                    trovati.append(p)
-        except OSError:
-            pass
-        return trovati
+        return archivi_in(self.folder.get())
+
+    def in_coda(self):
+        """Indirizzi e chiavi dei video gia' messi in coda (per non avere doppioni)."""
+        x = set()
+        for e in self.coda:
+            for it in e['items'] or []:
+                x.add(it['url'])
+                if it.get('chiave'):
+                    x.add(it['chiave'])
+        return x
 
     def dimentica(self):
         archivi = self.archivi()
@@ -794,6 +949,8 @@ class App(tk.Tk):
             messagebox.showerror(APP, f'Cartella non valida:\n{ex}')
             return
         self.salva_impostazioni()
+        if self.salta.get():
+            unisci_archivi(self.folder.get())
         self.cfg = {
             'cartella': self.folder.get(), 'separate': self.separate.get(),
             'numera': self.numera.get(), 'salta': self.salta.get(),
@@ -855,11 +1012,19 @@ class App(tk.Tk):
         self.q.put(('status', f'Analisi: {e["url"]}'))
         try:
             titolo, items = self.motore.analizza(e['link'], e['tutto'], e['limite'])
+            gia = gia_scaricati(self.dest) if self.salta_attivo else set()
+            presenti = {i for i, it in enumerate(items) if it.get('chiave') in gia}
             e['titolo'] = titolo
-            e['checked'] = set(range(len(items)))
+            e['checked'] = set(range(len(items))) - presenti
+            e['marks'] = {i: '=' for i in presenti}
             e['items'] = items
-            e['stato'] = 'pronto' if items else 'vuoto'
-            self.q.put(('log', f'Analizzato "{titolo}": {len(items)} brani.'))
+            e['stato'] = 'pronto' if e['checked'] else ('vuoto' if not items else 'fatto')
+            if items and not e['checked']:
+                e['esito'], e['sel'] = 'tutti già scaricati', False
+            msg = f'Analizzato "{titolo}": {len(items)} brani'
+            if presenti:
+                msg += f', di cui {len(presenti)} già scaricati (non spuntati, segno "=")'
+            self.q.put(('log', msg + '.'))
         except DownloadCancelled:
             e['stato'] = 'nuovo'
         except Exception as ex:
@@ -881,7 +1046,10 @@ class App(tk.Tk):
         e['stato'], e['esito'], e['marks'] = 'scarica', '', {}
         self.q.put(('entry', e['id']))
         self.q.put(('log', f'--- Link {n_link} di {tot}: {e["titolo"]} ({len(brani)} brani)'))
-        ok, err, salt, interrotto = self.motore.scarica(e['id'], e['titolo'], brani, self.cfg, n_link, tot)
+        cfg = dict(self.cfg)
+        if e.get('formato'):                 # es. karaoke: formato scelto nella ricerca
+            cfg['formato'] = e['formato']
+        ok, err, salt, interrotto = self.motore.scarica(e['id'], e['titolo'], brani, cfg, n_link, tot)
         parti = [f'{ok} scaricati']
         if salt:
             parti.append(f'{salt} già presenti')
@@ -986,6 +1154,240 @@ class App(tk.Tk):
             return
         self.stop_flag.set()
         self.salva_impostazioni()
+        self.destroy()
+
+
+# ----------------------------------------------------------------------------
+# Finestra "Cerca karaoke"
+# ----------------------------------------------------------------------------
+class FinestraKaraoke(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title(f'{APP} – Cerca karaoke')
+        self.geometry('900x640')
+        self.minsize(760, 520)
+        self.q = queue.Queue()
+        self.stop = threading.Event()
+        self.motore = Motore(self.q, self.stop)
+        self.busy = False
+        self.risultati = []
+        self.checked = set()
+
+        self.testo = tk.StringVar()
+        self.tipo = tk.StringVar(value='italiani')
+        self.quanti = tk.StringVar(value='30')
+        self.solo_k = tk.BooleanVar(value=True)
+        self.no_lunghi = tk.BooleanVar(value=True)
+        self.nascondi = tk.BooleanVar(value=True)
+        self.formato = tk.StringVar(value='video')
+        self.subito = tk.BooleanVar(value=True)
+
+        pad = {'padx': 8, 'pady': 3}
+        f = ttk.Frame(self)
+        f.pack(fill='both', expand=True, padx=8, pady=6)
+
+        ttk.Label(f, text='Canzone o cantante (lascia vuoto per i karaoke più popolari):').pack(anchor='w', **pad)
+        r = ttk.Frame(f)
+        r.pack(fill='x', **pad)
+        en = ttk.Entry(r, textvariable=self.testo)
+        en.pack(side='left', fill='x', expand=True)
+        en.bind('<Return>', lambda ev: self.cerca())
+        en.focus_set()
+        self.btn_cerca = ttk.Button(r, text='Cerca', command=self.cerca)
+        self.btn_cerca.pack(side='left', padx=(6, 0))
+        self.btn_ferma = ttk.Button(r, text='Ferma', command=self.ferma, state='disabled')
+        self.btn_ferma.pack(side='left', padx=(6, 0))
+
+        r2 = ttk.Frame(f)
+        r2.pack(fill='x', **pad)
+        ttk.Label(r2, text='Karaoke:').pack(side='left')
+        for testo, val in (('Italiani', 'italiani'), ('Stranieri', 'stranieri'), ('Tutti', 'tutti')):
+            ttk.Radiobutton(r2, text=testo, variable=self.tipo, value=val).pack(side='left', padx=6)
+        ttk.Label(r2, text='Risultati per tipo:').pack(side='left', padx=(18, 4))
+        ttk.Spinbox(r2, from_=5, to=100, increment=5, width=5, textvariable=self.quanti).pack(side='left')
+
+        r3 = ttk.Frame(f)
+        r3.pack(fill='x', **pad)
+        ttk.Checkbutton(r3, text='Solo video karaoke / basi (scarta gli altri)',
+                        variable=self.solo_k).pack(side='left')
+        ttk.Checkbutton(r3, text='Escludi le raccolte lunghe (oltre 15 minuti)',
+                        variable=self.no_lunghi).pack(side='left', padx=14)
+        ttk.Checkbutton(r3, text='Nascondi quelli già scaricati o già in coda',
+                        variable=self.nascondi).pack(side='left')
+
+        lb = ttk.LabelFrame(f, text='Risultati – clic su una riga per spuntarla o toglierla')
+        lb.pack(fill='both', expand=True, **pad)
+        tf = ttk.Frame(lb)
+        tf.pack(fill='both', expand=True, padx=6, pady=(4, 2))
+        self.tree = ttk.Treeview(tf, columns=('ok', 'n', 'titolo', 'canale', 'durata', 'tipo'),
+                                 show='headings', selectmode='none')
+        for col, txt, w, anc, st in (('ok', '✓', 34, 'center', False), ('n', 'N.', 40, 'e', False),
+                                     ('titolo', 'Titolo', 430, 'w', True), ('canale', 'Canale', 170, 'w', False),
+                                     ('durata', 'Durata', 60, 'e', False), ('tipo', 'Tipo', 80, 'w', False)):
+            self.tree.heading(col, text=txt)
+            self.tree.column(col, width=w, anchor=anc, stretch=st)
+        sb = ttk.Scrollbar(tf, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self.tree.bind('<Button-1>', self.clic)
+        rb = ttk.Frame(lb)
+        rb.pack(fill='x', padx=6, pady=(2, 5))
+        ttk.Button(rb, text='Seleziona tutti', command=lambda: self.tutti(True)).pack(side='left')
+        ttk.Button(rb, text='Deseleziona tutti', command=lambda: self.tutti(False)).pack(side='left', padx=6)
+        self.lbl = ttk.Label(rb, text='Scrivi una canzone o un cantante e premi Cerca.')
+        self.lbl.pack(side='left', padx=10)
+
+        r4 = ttk.Frame(f)
+        r4.pack(fill='x', **pad)
+        ttk.Label(r4, text='Scarica come:').pack(side='left')
+        ttk.Radiobutton(r4, text='Video karaoke (con il testo a schermo)', variable=self.formato,
+                        value='video').pack(side='left', padx=6)
+        ttk.Radiobutton(r4, text='Solo audio (base mp3)', variable=self.formato,
+                        value='audio').pack(side='left', padx=6)
+        ttk.Checkbutton(r4, text='Avvia subito il download', variable=self.subito).pack(side='left', padx=14)
+
+        r5 = ttk.Frame(f)
+        r5.pack(fill='x', **pad)
+        self.btn_invia = ttk.Button(r5, text='INVIA I SELEZIONATI AL DOWNLOAD', command=self.invia, state='disabled')
+        self.btn_invia.pack(side='left', fill='x', expand=True)
+        ttk.Button(r5, text='Chiudi', command=self.chiudi).pack(side='left', padx=(6, 0))
+        self.status = ttk.Label(f, text='')
+        self.status.pack(anchor='w', **pad)
+
+        self.protocol('WM_DELETE_WINDOW', self.chiudi)
+        self.after(100, self.poll)
+
+    # ------------------------------------------------------------ ricerca
+    def cerca(self):
+        if self.busy:
+            return
+        try:
+            quanti = max(5, min(100, int(self.quanti.get())))
+        except ValueError:
+            quanti = 30
+        tipi = ['italiani', 'stranieri'] if self.tipo.get() == 'tutti' else [self.tipo.get()]
+        escludi = set()
+        if self.nascondi.get():
+            escludi = gia_scaricati(self.app.folder.get()) | self.app.in_coda()
+        args = (self.testo.get(), tipi, quanti, self.solo_k.get(), self.no_lunghi.get(), escludi)
+        self.busy = True
+        self.stop.clear()
+        self.btn_cerca.config(state='disabled')
+        self.btn_ferma.config(state='normal')
+        self.btn_invia.config(state='disabled')
+        self.status.config(text='Ricerca in corso...')
+
+        def lavoro():
+            try:
+                self.q.put(('risultati', self.motore.cerca_karaoke(*args)))
+            except DownloadCancelled:
+                self.q.put(('errore', 'Ricerca fermata.'))
+            except Exception as ex:
+                self.q.put(('errore', f'Errore nella ricerca: {ex}'))
+        threading.Thread(target=lavoro, daemon=True).start()
+
+    def ferma(self):
+        if self.busy:
+            self.stop.set()
+            self.status.config(text='Fermo la ricerca...')
+
+    def poll(self):
+        try:
+            while True:
+                k, v = self.q.get_nowait()
+                if k == 'status':
+                    self.status.config(text=v)
+                elif k == 'risultati':
+                    self.fine_ricerca()
+                    self.mostra(v)
+                    gia = getattr(self.motore, 'esclusi', 0)
+                    extra = ''
+                    if gia:
+                        extra = (' (1 nascosto perché già scaricato o già in coda)' if gia == 1 else
+                                 f' ({gia} nascosti perché già scaricati o già in coda)')
+                    if v:
+                        testo = f'Trovati {len(v)} karaoke nuovi.' + extra
+                    elif gia:
+                        testo = (f'Nessun karaoke nuovo: i {gia} trovati sono tutti già scaricati '
+                                 'o già in coda. Prova con un\'altra canzone o aumenta i risultati.')
+                    else:
+                        testo = ('Nessun karaoke trovato: prova a scrivere in modo diverso '
+                                 'o togli "Solo video karaoke".')
+                    self.status.config(text=testo)
+                elif k == 'errore':
+                    self.fine_ricerca()
+                    self.status.config(text=v)
+        except queue.Empty:
+            pass
+        if self.winfo_exists():
+            self.after(100, self.poll)
+
+    def fine_ricerca(self):
+        self.busy = False
+        self.btn_cerca.config(state='normal')
+        self.btn_ferma.config(state='disabled')
+
+    # ------------------------------------------------------------ elenco
+    def mostra(self, risultati):
+        self.risultati = risultati
+        self.checked = set(range(len(risultati)))
+        self.tree.delete(*self.tree.get_children())
+        for i, it in enumerate(risultati):
+            self.tree.insert('', 'end', iid=str(i), values=('✓', i + 1, it['title'], it['channel'],
+                                                            durata(it.get('duration')), it['tipo']))
+        self.conta()
+
+    def conta(self):
+        n = len(self.checked)
+        self.lbl.config(text=f'{len(self.risultati)} trovati, {n} selezionati')
+        self.btn_invia.config(state='normal' if n and not self.busy else 'disabled')
+
+    def clic(self, ev):
+        iid = self.tree.identify_row(ev.y)
+        if not iid:
+            return 'break'
+        i = int(iid)
+        if i in self.checked:
+            self.checked.discard(i)
+        else:
+            self.checked.add(i)
+        self.tree.set(iid, 'ok', '✓' if i in self.checked else '')
+        self.conta()
+        return 'break'
+
+    def tutti(self, si):
+        self.checked = set(range(len(self.risultati))) if si else set()
+        for iid in self.tree.get_children():
+            self.tree.set(iid, 'ok', '✓' if si else '')
+        self.conta()
+
+    # ------------------------------------------------------------ invio
+    def invia(self):
+        scelti = [self.risultati[i] for i in sorted(self.checked)]
+        if not scelti:
+            return
+        a = self.app
+        if self.formato.get() == 'audio':
+            fa = a.aformat.get() if a.aformat.get() != 'originale' else 'mp3'
+            formato = formato_scelto('audio', a.quality.get(), fa, a.abitrate.get())
+        else:
+            formato = formato_scelto('full', a.quality.get(), a.aformat.get(), a.abitrate.get())
+        testo = self.testo.get().strip()
+        tipo = {'italiani': 'italiani', 'stranieri': 'stranieri', 'tutti': 'italiani e stranieri'}[self.tipo.get()]
+        titolo = f'Karaoke - {testo}' if testo else f'Karaoke {tipo}'
+        if not a.aggiungi_preparato(titolo, scelti, formato):
+            return
+        if self.subito.get():
+            a.scarica()
+            self.status.config(text=f'Inviati {len(scelti)} karaoke: il download è partito nella finestra principale.')
+        else:
+            self.status.config(text=f'Inviati {len(scelti)} karaoke alla coda. '
+                                    'Premi SCARICA LA CODA nella finestra principale.')
+
+    def chiudi(self):
+        self.stop.set()
         self.destroy()
 
 
