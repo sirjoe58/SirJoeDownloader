@@ -15,14 +15,17 @@ on:
 permissions:
   contents: write
 
-env:
-  TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('v2.1.{0}', github.run_number) }}
-
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Nome versione (da VERSION in downloader.py)
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then T="${GITHUB_REF#refs/tags/}"
+          else V=$(grep -m1 "^VERSION" downloader.py | sed -E "s/.*'([0-9.]+)'.*/\1/"); T="v${V}.${{ github.run_number }}"; fi
+          echo "TAG=$T" >> "$GITHUB_ENV"; echo "Versione: $T"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -66,6 +69,12 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+      - name: Nome versione (da VERSION in downloader.py)
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then T="${GITHUB_REF#refs/tags/}"
+          else V=$(grep -m1 "^VERSION" downloader.py | sed -E "s/.*'([0-9.]+)'.*/\1/"); T="v${V}.${{ github.run_number }}"; fi
+          echo "TAG=$T" >> "$GITHUB_ENV"; echo "Versione: $T"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
